@@ -1,0 +1,17 @@
+__pycache__/
+.venv/
+*.py[cod]
+.env
+*.env
+config.ini
+!RedditClient.env.example
+GeneratedVideos/
+GoogleTranslate/
+Tiktok/
+PyTTS/
+MinecraftVid.mp4
+Temp.txt
+SubtitlesReference.txt
+VoiceErrors.txt
+voices/piper/*.onnx
+voices/piper/*.onnx.json
