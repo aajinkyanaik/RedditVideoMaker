@@ -11,7 +11,31 @@ python start_gui.py
 This starts the local FastAPI backend and Svelte frontend together. Press Ctrl+C
 or close the launcher to stop both servers.
 
+The GUI runs at `http://127.0.0.1:5173/` and uses the backend at
+`http://127.0.0.1:8000/`. The launcher requires the project `.venv`, Node.js,
+and frontend dependencies (`frontend/node_modules`). If frontend dependencies
+are not installed yet:
+
+```powershell
+cd frontend
+npm.cmd install
+cd ..
+python start_gui.py
+```
+
+The GUI and CLI/TUI remain separate entry points: `start_gui.py`/the GUI uses
+the existing Python pipeline where possible, while `main.py`, `premain.py`,
+and `configure.py` remain available for their standalone workflows.
+
 RedditVideoMaker is an interactive Windows desktop application that turns Reddit posts into narrated, subtitled short-form videos. It combines Reddit post retrieval, text editing, speech synthesis, background footage, Whisper transcription, and MoviePy rendering in a single Python pipeline.
+
+## GUI and backend layout
+
+- `frontend/` — Svelte + Vite modular project/stage interface.
+- `backend/` — local FastAPI API, SQLite/project state, setup, and media job endpoints.
+- `backend/.data/` — local runtime configuration, database, and cached artifacts (gitignored).
+- `GeneratedVoices/` — generated voice output grouped by backend (gitignored).
+- `start_gui.py` — starts and shuts down FastAPI and Vite together.
 
 ## Features
 
