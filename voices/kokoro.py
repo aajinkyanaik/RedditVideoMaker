@@ -43,7 +43,7 @@ class KokoroTTS:
         if not chunks:
             raise RuntimeError("Kokoro generated no audio.")
 
-        output_directory = pathlib.Path(self.FileDir) / "Kokoro"
+        output_directory = pathlib.Path(self.FileDir) / "GeneratedVoices" / "Kokoro"
         output_directory.mkdir(parents=True, exist_ok=True)
         output_path = output_directory / File
         sf.write(str(output_path), np.concatenate(chunks), 24000)

@@ -5,9 +5,11 @@ import wave
 try:
     from piper_tts import PiperVoice
     from piper_tts.download_voices import get_voices
+    from piper_tts.config import SynthesisConfig
 except ImportError:
     PiperVoice = None
     get_voices = None
+    SynthesisConfig = None
 
 
 class PiperTTS:
@@ -33,7 +35,7 @@ class PiperTTS:
     def list_installed_voices(self) -> list[dict[str, str]]:
         search_roots = [
             pathlib.Path(self.FileDir) / "voices",
-            pathlib.Path(self.FileDir) / "Piper",
+            pathlib.Path(self.FileDir) / "GeneratedVoices" / "Piper",
             pathlib.Path.cwd(),
         ]
         found = []
@@ -64,6 +66,7 @@ class PiperTTS:
         File: str = "PiperTTS.wav",
         Repeat: int = 1,
         use_cuda: bool = False,
+        speed: float = 1.0,
     ):
         if PiperVoice is None:
             raise RuntimeError("Piper is not installed. Install it with 'pip install piper-tts'.")
@@ -75,12 +78,17 @@ class PiperTTS:
         if not config_path.is_file():
             raise FileNotFoundError(f"Piper voice config not found: {config_path}")
 
-        output_directory = pathlib.Path(self.FileDir) / "Piper"
+        output_directory = pathlib.Path(self.FileDir) / "GeneratedVoices" / "Piper"
         output_directory.mkdir(parents=True, exist_ok=True)
         output_path = output_directory / File
 
         voice = PiperVoice.load(model_path, config_path=config_path, use_cuda=use_cuda)
         repeat = max(1, Repeat)
+        synthesis_config = (
+            SynthesisConfig(length_scale=1.0 / max(0.25, speed))
+            if SynthesisConfig is not None
+            else None
+        )
         with tempfile.TemporaryDirectory(prefix="piper-tts-") as temp_directory:
             temp_directory_path = pathlib.Path(temp_directory)
             audio_frames = []
@@ -91,7 +99,7 @@ class PiperTTS:
             for index in range(repeat):
                 temp_path = temp_directory_path / f"{index}.wav"
                 with wave.open(str(temp_path), "wb") as wav_file:
-                    voice.synthesize_wav(self.text, wav_file)
+                    voice.synthesize_wav(self.text, wav_file, syn_config=synthesis_config)
 
                 with wave.open(str(temp_path), "rb") as wav_file:
                     if sample_rate is None:

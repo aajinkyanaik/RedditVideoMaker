@@ -1,5 +1,16 @@
 # RedditVideoMaker
 
+## Combined GUI launcher
+
+From the project root, run:
+
+```powershell
+python start_gui.py
+```
+
+This starts the local FastAPI backend and Svelte frontend together. Press Ctrl+C
+or close the launcher to stop both servers.
+
 RedditVideoMaker is an interactive Windows desktop application that turns Reddit posts into narrated, subtitled short-form videos. It combines Reddit post retrieval, text editing, speech synthesis, background footage, Whisper transcription, and MoviePy rendering in a single Python pipeline.
 
 ## Features

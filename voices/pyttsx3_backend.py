@@ -23,7 +23,7 @@ class Pyttsx3TTS:
     ):
         if VoiceID is None:
             VoiceID = random.choice(self.list_voices()).id
-        output_directory = pathlib.Path(self.FileDir) / "PyTTS"
+        output_directory = pathlib.Path(self.FileDir) / "GeneratedVoices" / "PyTTS"
         output_directory.mkdir(parents=True, exist_ok=True)
         output_path = output_directory / File
 

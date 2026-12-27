@@ -6,6 +6,7 @@ __pycache__/
 config.ini
 !RedditClient.env.example
 GeneratedVideos/
+GeneratedVoices/
 GoogleTranslate/
 Tiktok/
 PyTTS/

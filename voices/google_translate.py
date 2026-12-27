@@ -12,7 +12,7 @@ class GoogleTranslateTTS:
 
     def synthesize(self, File: str = "gtts.mp3", Repeat: int = 1):
         ensure_network(check_url="https://translate.google.com/")
-        output_directory = pathlib.Path(self.FileDir) / "GoogleTranslate"
+        output_directory = pathlib.Path(self.FileDir) / "GeneratedVoices" / "GoogleTranslate"
         output_directory.mkdir(parents=True, exist_ok=True)
         output_path = output_directory / File
         gtts.gTTS(self.text).save(str(output_path))

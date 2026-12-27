@@ -82,7 +82,7 @@ class TikTokTTS:
         output_directory = (
             pathlib.Path(OutputDirectory)
             if OutputDirectory is not None
-            else pathlib.Path(self.FileDir) / "Tiktok"
+            else pathlib.Path(self.FileDir) / "GeneratedVoices" / "Tiktok"
         )
         output_directory.mkdir(parents=True, exist_ok=True)
         output_path = output_directory / File
@@ -104,6 +104,6 @@ class TikTokTTS:
         ]
         for voice in voices:
             self.synthesize(voice, f"{voice}TikTokTTS.mp3")
-        output_directory = pathlib.Path(self.FileDir) / "Tiktok"
+        output_directory = pathlib.Path(self.FileDir) / "GeneratedVoices" / "Tiktok"
         selected = input("All voices have been made!\nSelect a voice:\n")
         return output_directory / f"{selected}TikTokTTS.mp3"
