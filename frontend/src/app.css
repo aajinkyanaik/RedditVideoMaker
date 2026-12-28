@@ -107,6 +107,14 @@ button:disabled { cursor: not-allowed; opacity: 0.48; }
 .status-dot.checking { background: #e2b84b; }
 
 .project-list { display: grid; gap: 4px; }
+.project-row { display:grid; grid-template-columns:minmax(0,1fr) 28px 28px; align-items:center; border-radius:7px; }
+.project-row.active, .project-row:hover { background:#30313a; }
+.project-load { display:flex; align-items:center; gap:9px; min-width:0; padding:9px; border:0; color:#dadae0; background:transparent; text-align:left; }
+.project-load span:last-child { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.project-action { display:grid; place-items:center; width:26px; height:26px; padding:0; border:0; border-radius:5px; color:#dadae0; background:transparent; opacity:0; }
+.project-row:hover .project-action, .project-row.active .project-action { opacity:1; }
+.project-action:hover { background:#454650; }
+.autosave-status { color:#777985; font-size:11px; }
 .project-list button {
   display: flex;
   align-items: center;
@@ -433,6 +441,8 @@ main { min-width: 0; background: #f7f7f8; }
 .conflict { display:grid; gap:6px; padding:10px; border-left:3px solid #d3a72c; background:#fff8dc; }
 .conflict > div { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
 .manual-resolution textarea { width:100%; }
+.transcript-same { padding:10px 12px; border:1px solid #67b883; border-radius:8px; background:#effaf3; }
+.transcript-same p { margin:4px 0 0; color:#4d6856; }
 
 .voice-stage { display: grid; gap: 18px; }
 .voice-toolbar { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }
@@ -453,7 +463,8 @@ main { min-width: 0; background: #f7f7f8; }
 .crop-preview { position: relative; }
 .crop-frame { position:absolute; top:0; bottom:0; width:30%; transform:translateX(-50%); border:2px solid #8c78ff; pointer-events:none; }
 .crop-preview video.landscape { width: 100%; height: auto; }
-.crop-frame.portrait { left:50%; width:24%; background: rgba(124,92,255,.08); }
+.crop-frame.portrait { left:50%; width:31.5%; background: rgba(124,92,255,.08); }
+.crop-options-break { height: 1px; margin: 8px 0 2px; background: #d7d8de; }
 .background-options { display: grid; align-content: start; gap: 8px; }
 .background-options small { color: #777985; font-size: 11px; }
 .stage-navigation { display: flex; justify-content: space-between; margin-top: 24px; padding-top: 16px; border-top: 1px solid #ededf0; }

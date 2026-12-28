@@ -3,7 +3,7 @@
     id: string
     name: string
     description: string
-    settings: Record<string, unknown>
+    settings: Record<string, any>
   }
 
   type Stage = {
@@ -89,6 +89,8 @@
   let transcriptWhisper = $state('')
   let transcriptConflicts = $state<{ type: string; narration: string; whisper: string }[]>([])
   let transcriptLoading = $state(false)
+  let transcriptSame = $state(false)
+  let transcriptAutoAdvance = $state(false)
   let transcriptResolved = $state<'narration' | 'whisper' | 'manual'>('narration')
   let transcriptManual = $state('')
   let timingChoice = $state<Record<number, 'keep' | 'realign'>>({})
@@ -119,6 +121,9 @@
   }
   let piperDownloadConfirm = $state(false)
   let piperDownloading = $state(false)
+  let autosaveStatus = $state('Saved')
+  let autosaveTimer: ReturnType<typeof setTimeout> | undefined
+  let autosaveProjectId = ''
   let overwriteConfirm = $state(false)
   let renderCodec = $state('h264')
   let renderQuality = $state('standard')
@@ -212,6 +217,7 @@
     const index = visibleStages.findIndex((stage) => stage.id === activeStage)
     if (index < 0 || index >= visibleStages.length - 1) return
     highestUnlocked = Math.max(highestUnlocked, index + 2)
+    transcriptAutoAdvance = visibleStages[index + 1].id === 'transcript_check'
     selectStage(visibleStages[index + 1])
   }
 
@@ -227,6 +233,17 @@
     }
     activeStage = stage.id
     if (stage.id === 'background' && voiceUrl && !backgroundUrl) generateBackground(false)
+    if (stage.id === 'transcript_check' && voiceUrl && !transcriptNarration && !transcriptLoading) {
+      compareTranscript()
+    } else if (stage.id === 'transcript_check' && transcriptSame && transcriptAutoAdvance) {
+      transcriptAutoAdvance = false
+      goToStageAfter('transcript_check')
+    }
+  }
+
+  function goToStageAfter(id: string) {
+    const index = visibleStages.findIndex((stage) => stage.id === id)
+    if (index >= 0 && index < visibleStages.length - 1) selectStage(visibleStages[index + 1])
   }
 
   async function loadVoiceOptions() {
@@ -463,6 +480,14 @@
       transcriptWhisper = result.whisper
       transcriptConflicts = result.conflicts ?? []
       transcriptManual = result.narration
+      transcriptSame = Boolean(result.same)
+      if (transcriptSame) {
+        transcriptResolved = 'narration'
+        if (transcriptAutoAdvance) {
+          transcriptAutoAdvance = false
+          goToStageAfter('transcript_check')
+        }
+      }
     } catch (cause) {
       error = cause instanceof Error ? cause.message : 'Transcript comparison failed'
     } finally {
@@ -653,7 +678,11 @@
       const health = await request('/api/health')
       backendStatus = health.status === 'ok' ? 'connected' : 'unavailable'
       projects = await request('/api/projects')
-      if (!activeProject && projects.length) activeProject = projects[0]
+      if (!activeProject && projects.length) {
+        activeProject = projects[0]
+        autosaveProjectId = projects[0].id
+        applyProjectSettings(projects[0])
+      }
     } catch (cause) {
       backendStatus = 'unavailable'
       error = cause instanceof Error ? cause.message : 'Could not reach the backend'
@@ -673,14 +702,121 @@
       activeProject = project
       newProjectName = ''
       error = ''
+      autosaveProjectId = project.id
     } catch (cause) {
       error = cause instanceof Error ? cause.message : 'Could not create project'
     }
   }
 
+  function applyProjectSettings(project: Project) {
+    const settings = project.settings ?? {}
+    sourceUrl = settings.sourceUrl ?? sourceUrl
+    sourceSubreddit = settings.sourceSubreddit ?? sourceSubreddit
+    customSourceText = settings.customSourceText ?? ''
+    sourceMode = settings.sourceMode ?? 'body'
+    commentCount = settings.commentCount ?? 5
+    narrationText = settings.narrationText ?? ''
+    voiceBackend = settings.voiceBackend ?? voiceBackend
+    voiceId = settings.voiceId ?? voiceId
+    voiceRate = settings.voiceRate ?? voiceRate
+    voiceSpeed = settings.voiceSpeed ?? voiceSpeed
+    voiceUrl = settings.voiceUrl ?? ''
+    voiceSourcePath = settings.voiceSourcePath ?? ''
+    backgroundUrl = settings.backgroundUrl ?? ''
+    backgroundMode = settings.backgroundMode ?? 'portrait'
+    cropX = settings.cropX ?? 50
+    activeStage = settings.activeStage ?? 'source'
+    highestUnlocked = settings.highestUnlocked ?? 1
+  }
+
   function selectProject(project: Project) {
     activeProject = project
+    autosaveProjectId = project.id
+    applyProjectSettings(project)
   }
+
+  function projectSnapshot() {
+    return {
+      activeStage,
+      highestUnlocked,
+      sourceDone,
+      sourceUrl,
+      sourceSubreddit,
+      customSourceText,
+      sourceMode,
+      commentCount,
+      narrationText,
+      voiceBackend,
+      voiceId,
+      voiceRate,
+      voiceSpeed,
+      voiceUrl,
+      voiceSourcePath,
+      backgroundUrl,
+      backgroundMode,
+      cropX,
+      subtitleForeground,
+      subtitleBackground,
+      subtitleFont,
+      subtitleSize,
+      subtitleStrokeWidth,
+      subtitleStrokeColor,
+      subtitlePosition,
+      subtitleMethod,
+      whisperModel,
+      whisperDevice,
+      whisperCompute,
+      whisperBeam,
+      subtitleGrouping,
+      subtitleWordsPerGroup,
+      subtitleTransparentBackground,
+      subtitleTransparentStroke,
+    }
+  }
+
+  async function saveActiveProject() {
+    if (!activeProject) return
+    try {
+      const saved = await request(`/api/projects/${activeProject.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ settings: projectSnapshot() }),
+      })
+      activeProject = saved
+      projects = projects.map((project) => project.id === saved.id ? saved : project)
+      autosaveStatus = 'Saved'
+    } catch (cause) {
+      autosaveStatus = 'Save failed'
+      error = cause instanceof Error ? cause.message : 'Could not save project'
+    }
+  }
+
+  function scheduleAutosave(projectId: string) {
+    if (!projectId) return
+    autosaveStatus = 'Saving...'
+    if (autosaveTimer) clearTimeout(autosaveTimer)
+    autosaveTimer = setTimeout(saveActiveProject, 750)
+  }
+
+  async function deleteProject(project: Project) {
+    if (!confirm(`Delete project "${project.name}"?`)) return
+    try {
+      await request(`/api/projects/${project.id}`, { method: 'DELETE' })
+      projects = projects.filter((item) => item.id !== project.id)
+      if (activeProject?.id === project.id) {
+        activeProject = projects[0] ?? null
+        autosaveProjectId = projects[0]?.id ?? ''
+        if (projects[0]) applyProjectSettings(projects[0])
+      }
+    } catch (cause) {
+      error = cause instanceof Error ? cause.message : 'Could not delete project'
+    }
+  }
+
+  $effect(() => {
+    projectSnapshot()
+    scheduleAutosave(autosaveProjectId)
+  })
 
   loadSetup()
   loadProjects()
@@ -776,13 +912,14 @@
     <div class="project-list">
       {#if projects.length}
         {#each projects as project}
-          <button
-            class={activeProject?.id === project.id ? 'active' : ''}
-            onclick={() => selectProject(project)}
-          >
-            <span class="project-icon">P</span>
-            <span>{project.name}</span>
-          </button>
+          <div class={`project-row ${activeProject?.id === project.id ? 'active' : ''}`} title={`At stage: ${project.settings?.activeStage ?? 'source'}`}>
+            <button class="project-load" onclick={() => selectProject(project)} aria-label={`Load ${project.name}`}>
+              <span class="project-icon">P</span>
+              <span>{project.name}</span>
+            </button>
+            <button class="project-action" onclick={() => selectProject(project)} title={`Load project (at ${project.settings?.activeStage ?? 'source'})`} aria-label={`Load ${project.name}`}>💾</button>
+            <button class="project-action" onclick={() => deleteProject(project)} title="Delete project" aria-label={`Delete ${project.name}`}>🗑</button>
+          </div>
         {/each}
       {:else}
         <p class="empty-note">No projects yet.</p>
@@ -811,8 +948,9 @@
         <span class="backend-state {backendStatus}">
           {backendStatus === 'connected' ? 'Backend connected' : 'Backend unavailable'}
         </span>
+        <span class="autosave-status">{autosaveStatus}</span>
         <button class="secondary" onclick={openConfigure}>Configure</button>
-        <button class="secondary" disabled={!activeProject}>Save project</button>
+        <button class="secondary" onclick={saveActiveProject} disabled={!activeProject}>Save project</button>
       </div>
     </header>
 
@@ -994,6 +1132,12 @@
               <span>{transcriptConflicts.length} differences</span>
             </div>
             {#if transcriptNarration || transcriptWhisper}
+              {#if transcriptSame}
+                <div class="transcript-same">
+                  <strong>No differences found.</strong>
+                  <p>Narration will be used for subtitles with Whisper timestamps.</p>
+                </div>
+              {/if}
               <div class="merge-columns">
                 <section>
                   <h3>Narration (default)</h3>
@@ -1018,12 +1162,14 @@
                   {/each}
                 </div>
               {/if}
-              <div class="manual-resolution">
-                <label><input type="radio" name="resolved-source" bind:group={transcriptResolved} value="manual" /> Manual resolution</label>
-                {#if transcriptResolved === 'manual'}
-                  <textarea rows="8" bind:value={transcriptManual}></textarea>
-                {/if}
-              </div>
+              {#if !transcriptSame}
+                <div class="manual-resolution">
+                  <label><input type="radio" name="resolved-source" bind:group={transcriptResolved} value="manual" /> Manual resolution</label>
+                  {#if transcriptResolved === 'manual'}
+                    <textarea rows="8" bind:value={transcriptManual}></textarea>
+                  {/if}
+                </div>
+              {/if}
             {/if}
           </div>
         {:else if activeStage === 'background'}
@@ -1032,11 +1178,7 @@
               <strong>Output mode</strong>
               <button class={backgroundMode === 'portrait' ? 'active' : ''} onclick={() => (backgroundMode = 'portrait')}>Portrait — crop landscape to 9:16</button>
               <button class={backgroundMode === 'landscape' ? 'active' : ''} onclick={() => (backgroundMode = 'landscape')}>Landscape — keep 16:9</button>
-              {#if backgroundMode === 'portrait'}<small>The selected clip will be center-cropped for portrait final render.</small>{/if}
             </div>
-            {#if backgroundMode === 'portrait'}
-              <button class="secondary" onclick={() => (cropX = 50)}>Center crop</button>
-            {/if}
             <div class="background-preview">
               {#if backgroundUrl}
                 <div
@@ -1046,7 +1188,7 @@
                   onpointerdown={dragCrop}
                   onpointermove={(event) => { if (event.buttons) moveCrop(event) }}
                 >
-                  <video class={backgroundMode === 'portrait' ? 'landscape' : 'landscape'} controls src={backgroundUrl}>
+                  <video class="landscape" controls src={backgroundUrl}>
                     <track kind="captions" />
                   </video>
                   {#if backgroundMode === 'portrait'}<div class="crop-frame portrait" style={`left:${cropX}%`}></div>{/if}
@@ -1064,6 +1206,10 @@
               <button class="primary" onclick={saveBackground} disabled={backgroundSaved}>{backgroundSaveConfirm ? 'Confirm save' : backgroundSaved ? 'Saved' : 'Save'}</button>
               {#if backgroundSaveConfirm}<small>Confirm save? Other cached clips will be deleted.</small>{/if}
               {#if backgroundSaved}<small>Saved. Cached alternatives have been removed.</small>{/if}
+              {#if backgroundMode === 'portrait'}
+                <div class="crop-options-break"></div>
+                <button class="secondary" onclick={() => (cropX = 50)}>Center crop</button>
+              {/if}
             </aside>
           </div>
         {:else if activeStage === 'subtitles'}

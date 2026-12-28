@@ -756,6 +756,15 @@ def compare_transcript(payload: TranscriptCompare) -> dict[str, Any]:
     if not voice.is_file():
         raise HTTPException(status_code=404, detail="Voice audio file not found")
     try:
+        import av
+        original_av_open = av.open
+        if not getattr(original_av_open, "__rvm_compatible__", False):
+            def rvm_av_open(file, *args, **kwargs):
+                kwargs.pop("metadata_errors", None)
+                return original_av_open(file, *args, **kwargs)
+            rvm_av_open.__rvm_compatible__ = True
+            av.open = rvm_av_open
+
         from faster_whisper import WhisperModel
 
         model = WhisperModel(
