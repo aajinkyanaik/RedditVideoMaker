@@ -1,6 +1,12 @@
 __pycache__/
 .venv/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
 *.py[cod]
+.DS_Store
+Thumbs.db
+*.log
 .env
 *.env
 config.ini
