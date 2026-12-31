@@ -40,6 +40,7 @@ VOICE_CACHE = CACHE_ROOT / "voice"
 BACKGROUND_CACHE = CACHE_ROOT / "background"
 CARD_CACHE = CACHE_ROOT / "reddit_card"
 PREVIEW_CACHE = CACHE_ROOT / "preview"
+WHISPER_CACHE = CACHE_ROOT / "whisper"
 
 
 def utc_now() -> str:
@@ -53,6 +54,7 @@ def connect() -> sqlite3.Connection:
     BACKGROUND_CACHE.mkdir(parents=True, exist_ok=True)
     CARD_CACHE.mkdir(parents=True, exist_ok=True)
     PREVIEW_CACHE.mkdir(parents=True, exist_ok=True)
+    WHISPER_CACHE.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(DB_PATH)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
@@ -179,6 +181,10 @@ class SourceLoad(BaseModel):
     custom_text: str = ""
     mode: str = "body"
     comment_count: int = Field(default=5, ge=1, le=50)
+    subreddits: str = ""
+    sort_by: str = ""
+    submission_limit: int = Field(default=20, ge=1, le=100)
+    use_multiple_subreddits: bool | None = None
 
 
 class VoiceGenerate(BaseModel):
@@ -226,12 +232,50 @@ class PreviewGenerate(BaseModel):
     crop_x: float = 0.5
 
 
+class SubtitleOptions(BaseModel):
+    enabled: bool = True
+    text: str = ""
+    model: str = "tiny.en"
+    device: str = "cpu"
+    compute_type: str = "float32"
+    beam_size: int = 10
+    grouping: str = "word"
+    words_per_group: int = 3
+    font: str = "Arial"
+    font_size: int = 64
+    foreground: str = "#ffffff"
+    background: str = "#000000"
+    transparent_background: bool = False
+    stroke_color: str = "#000000"
+    stroke_width: float = 2.0
+    transparent_stroke: bool = False
+    position: str = "center"
+    animation: str = "none"
+    animation_duration_ms: int = 150
+    auto_color: bool = False
+    cycle_colors: bool = False
+    auto_palette: bool = False
+    palette: list[str] = Field(default_factory=list)
+
+
 class RenderStart(BaseModel):
     background_path: str
     audio_path: str
     orientation: str = "portrait"
-    codec: str = "h264"
+    codec: str = "libx264"
+    audio_codec: str = "aac"
     quality: str = "standard"
+    subtitles: SubtitleOptions | None = None
+    output_dir: str = ""
+    filename_template: str = ""
+    project_name: str = ""
+    project_id: str = ""
+    keep_ass_file: bool = True
+    on_conflict: str = ""  # "", "overwrite", or "rename"
+
+
+class CacheClear(BaseModel):
+    kind: str
 
 
 class TranscriptCompare(BaseModel):
@@ -500,6 +544,14 @@ def generate_preview(payload: PreviewGenerate) -> dict[str, Any]:
             )
         else:
             clip = clip.resize(height=360)
+            target_width = 640
+            if clip.w > target_width:
+                x1 = (clip.w - target_width) / 2
+                clip = clip.crop(x1=x1, y1=0, x2=x1 + target_width, y2=clip.h)
+            elif clip.w < target_width:
+                clip = clip.resize(width=target_width)
+                y1 = max(0, (clip.h - 360) / 2)
+                clip = clip.crop(x1=0, y1=y1, x2=clip.w, y2=y1 + 360)
 
         audio = None
         if payload.audio_path:
@@ -595,76 +647,942 @@ def save_reddit_card(payload: RedditCardSave) -> dict[str, Any]:
         raise HTTPException(status_code=502, detail=f"Reddit card generation failed: {exc}") from exc
 
 
-def run_render(job_id: str, payload: RenderStart) -> None:
-    import imageio_ffmpeg
-    from moviepy.editor import AudioFileClip
+def _ensure_av_open_compat() -> None:
+    import av
 
-    background = Path(payload.background_path)
-    audio = Path(payload.audio_path)
-    if not background.is_file():
-        render_jobs[job_id].update(status="error", error="Background file not found")
-        return
-    if not audio.is_file():
-        render_jobs[job_id].update(status="error", error="Voice file not found")
-        return
+    original_av_open = av.open
+    if not getattr(original_av_open, "__rvm_compatible__", False):
+        def rvm_av_open(file, *args, **kwargs):
+            kwargs.pop("metadata_errors", None)
+            return original_av_open(file, *args, **kwargs)
 
-    audio_clip = AudioFileClip(str(audio))
-    duration = audio_clip.duration
-    audio_clip.close()
-    codec = {"h264": "libx264", "h265": "libx265", "vp9": "libvpx-vp9"}[payload.codec]
-    crf = {"draft": "28", "standard": "23", "high": "18"}[payload.quality]
-    width, height = ((1080, 1920) if payload.orientation == "portrait" else (1920, 1080))
-    output = DATA_ROOT / "renders" / f"{job_id}.mp4"
-    output.parent.mkdir(parents=True, exist_ok=True)
-    command = [
-        imageio_ffmpeg.get_ffmpeg_exe(),
-        "-stream_loop", "-1", "-i", str(background),
-        "-i", str(audio),
-        "-t", str(duration),
-        "-vf", f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}",
-        "-c:v", codec,
-        "-crf", crf,
-        "-preset", "ultrafast" if payload.quality == "draft" else "medium",
-        "-c:a", "aac",
-        "-shortest",
-        "-progress", "pipe:1",
-        "-nostats",
-        "-y", str(output),
-    ]
-    render_jobs[job_id].update(status="running", progress=0, log=["Starting FFmpeg render..."])
-    stderr_file = tempfile.TemporaryFile(mode="w+", encoding="utf-8")
-    process = subprocess.Popen(
-        command,
-        stdout=subprocess.PIPE,
-        stderr=stderr_file,
-        text=True,
+        rvm_av_open.__rvm_compatible__ = True
+        av.open = rvm_av_open
+
+
+def _hex_to_ass_color(hex_color: str, alpha: int = 0) -> str:
+    value = (hex_color or "#ffffff").strip().lstrip("#")
+    if len(value) == 3:
+        value = "".join(ch * 2 for ch in value)
+    if len(value) != 6:
+        value = "ffffff"
+    try:
+        r = int(value[0:2], 16)
+        g = int(value[2:4], 16)
+        b = int(value[4:6], 16)
+    except ValueError:
+        r, g, b = 255, 255, 255
+    a = max(0, min(255, int(alpha)))
+    return f"&H{a:02X}{b:02X}{g:02X}{r:02X}"
+
+
+def _format_ass_timestamp(seconds: float) -> str:
+    total_cs = max(0, round(seconds * 100))
+    hours, rem = divmod(total_cs, 360000)
+    minutes, rem = divmod(rem, 6000)
+    secs, cs = divmod(rem, 100)
+    return f"{hours}:{minutes:02d}:{secs:02d}.{cs:02d}"
+
+
+def _escape_ass_text(text: str) -> str:
+    return (
+        text.replace("\\", r"\\")
+        .replace("{", r"\{")
+        .replace("}", r"\}")
+        .replace("\r\n", r"\N")
+        .replace("\n", r"\N")
+        .replace("\r", r"\N")
+        .strip()
     )
-    assert process.stdout
-    for line in process.stdout:
-        if line.startswith("out_time_us="):
-            try:
-                elapsed = int(line.strip().split("=", 1)[1]) / 1_000_000
-                render_jobs[job_id]["progress"] = min(99, int(elapsed / duration * 100))
-            except Exception:
-                pass
-    process.wait()
-    stderr_file.seek(0)
-    verbose_lines = [line.rstrip() for line in stderr_file.readlines()[-30:] if line.rstrip()]
-    stderr_file.close()
-    render_jobs[job_id]["log"] = (render_jobs[job_id].get("log") or [])[-10:] + verbose_lines[-20:]
-    if process.returncode == 0:
-        render_jobs[job_id].update(status="done", progress=100, output=str(output))
+
+
+def _group_subtitle_words(
+    all_words: list[tuple[float, float, str]],
+    segment_groups: list[list[tuple[float, float, str]]],
+    grouping: str,
+    words_per_group: int,
+) -> list[tuple[float, float, str]]:
+    if grouping == "phrase":
+        entries: list[tuple[float, float, str]] = []
+        for group in segment_groups:
+            if not group:
+                continue
+            entries.append((group[0][0], group[-1][1], " ".join(w[2] for w in group)))
+        if entries:
+            return entries
+    elif grouping == "custom":
+        size = max(1, int(words_per_group or 1))
+        entries = []
+        for idx in range(0, len(all_words), size):
+            chunk = all_words[idx : idx + size]
+            entries.append((chunk[0][0], chunk[-1][1], " ".join(w[2] for w in chunk)))
+        return entries
+    return all_words
+
+
+WHISPER_MODEL_IDS = ("tiny.en", "base.en", "small.en", "medium.en", "large-v3")
+
+
+def _hf_hub_cache_dir() -> Path:
+    import os
+
+    hub_cache = os.environ.get("HF_HUB_CACHE")
+    if hub_cache:
+        return Path(hub_cache)
+    hf_home = os.environ.get("HF_HOME")
+    if hf_home:
+        return Path(hf_home) / "hub"
+    return Path.home() / ".cache" / "huggingface" / "hub"
+
+
+def _is_whisper_model_installed(model_id: str) -> bool:
+    cache_dir = _hf_hub_cache_dir()
+    candidate = cache_dir / f"models--Systran--faster-whisper-{model_id}"
+    return candidate.is_dir()
+
+
+@app.get("/api/whisper/models")
+def whisper_models() -> dict[str, Any]:
+    return {
+        "models": [
+            {
+                "id": model_id,
+                "installed": _is_whisper_model_installed(model_id),
+                "status": "(+)" if _is_whisper_model_installed(model_id) else "(-)",
+            }
+            for model_id in WHISPER_MODEL_IDS
+        ]
+    }
+
+
+def _whisper_cache_path(
+    audio_path: Path,
+    model_name: str,
+    device: str,
+    compute_type: str,
+    beam_size: int,
+) -> Path:
+    WHISPER_CACHE.mkdir(parents=True, exist_ok=True)
+    stat = audio_path.stat()
+    raw = (
+        f"{audio_path.name}|{stat.st_size}|{stat.st_mtime_ns}|"
+        f"{model_name}|{device}|{compute_type}|{max(1, int(beam_size))}"
+    )
+    key = sha256(raw.encode("utf-8")).hexdigest()[:24]
+    return WHISPER_CACHE / f"{key}.json"
+
+
+def _get_or_transcribe_whisper(
+    audio_path: Path,
+    model_name: str,
+    device: str,
+    compute_type: str,
+    beam_size: int,
+) -> tuple[list[tuple[float, float, str]], list[list[tuple[float, float, str]]], str, bool]:
+    cache_path = _whisper_cache_path(audio_path, model_name, device, compute_type, beam_size)
+    if cache_path.is_file():
+        try:
+            data = json.loads(cache_path.read_text(encoding="utf-8"))
+            all_words = [(float(w[0]), float(w[1]), str(w[2])) for w in data.get("words", [])]
+            segment_groups = [
+                [(float(w[0]), float(w[1]), str(w[2])) for w in grp]
+                for grp in data.get("segments", [])
+            ]
+            whisper_text = str(data.get("text", " ".join(w[2] for w in all_words)))
+            return all_words, segment_groups, whisper_text, True
+        except Exception:
+            pass
+
+    _ensure_av_open_compat()
+    from faster_whisper import WhisperModel
+
+    model = WhisperModel(
+        model_name or "tiny.en",
+        device=device or "cpu",
+        compute_type=compute_type or "float32",
+    )
+    segments, _ = model.transcribe(
+        str(audio_path),
+        beam_size=max(1, int(beam_size or 10)),
+        language="en",
+        word_timestamps=True,
+    )
+    all_words = []
+    segment_groups = []
+    for segment in segments:
+        group: list[tuple[float, float, str]] = []
+        if segment.words:
+            for word in segment.words:
+                token = word.word.strip()
+                if not token:
+                    continue
+                start = float(word.start)
+                end = max(start + 0.05, float(word.end))
+                item = (start, end, token)
+                all_words.append(item)
+                group.append(item)
+        else:
+            tokens = segment.text.strip().split()
+            if tokens:
+                seg_start = float(segment.start)
+                seg_end = max(seg_start + 0.05, float(segment.end))
+                step = (seg_end - seg_start) / len(tokens)
+                for idx, token in enumerate(tokens):
+                    start = seg_start + idx * step
+                    end = max(start + 0.05, seg_start + (idx + 1) * step)
+                    item = (start, end, token)
+                    all_words.append(item)
+                    group.append(item)
+        if group:
+            segment_groups.append(group)
+
+    whisper_text = " ".join(w[2] for w in all_words)
+    try:
+        cache_path.write_text(
+            json.dumps(
+                {
+                    "text": whisper_text,
+                    "words": [[w[0], w[1], w[2]] for w in all_words],
+                    "segments": [
+                        [[w[0], w[1], w[2]] for w in grp]
+                        for grp in segment_groups
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+    return all_words, segment_groups, whisper_text, False
+
+
+def _align_text_to_whisper_words(
+    custom_text: str,
+    whisper_words: list[tuple[float, float, str]],
+) -> list[tuple[float, float, str]]:
+    tokens = custom_text.split()
+    if not tokens or not whisper_words:
+        return whisper_words
+    if len(tokens) == len(whisper_words):
+        return [(w[0], w[1], tok) for w, tok in zip(whisper_words, tokens)]
+
+    import difflib
+
+    def _norm(value: str) -> str:
+        return re.sub(r"[^\w']+", "", value).lower()
+
+    matcher = difflib.SequenceMatcher(
+        a=[_norm(w[2]) for w in whisper_words],
+        b=[_norm(tok) for tok in tokens],
+    )
+    aligned: list[tuple[float, float, str]] = []
+    total_end = whisper_words[-1][1]
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            for wi, ti in zip(range(i1, i2), range(j1, j2)):
+                aligned.append((whisper_words[wi][0], whisper_words[wi][1], tokens[ti]))
+        elif tag in ("replace", "insert") and j2 > j1:
+            if i2 > i1:
+                span_start = whisper_words[i1][0]
+                span_end = whisper_words[i2 - 1][1]
+            else:
+                prev_end = whisper_words[i1 - 1][1] if i1 > 0 else 0.0
+                next_start = whisper_words[i1][0] if i1 < len(whisper_words) else total_end
+                span_start = prev_end
+                span_end = max(span_start + 0.05 * (j2 - j1), next_start)
+            count = j2 - j1
+            step = max(0.05, (span_end - span_start) / count)
+            for offset, ti in enumerate(range(j1, j2)):
+                start = span_start + offset * step
+                end = max(start + 0.05, span_start + (offset + 1) * step)
+                aligned.append((start, end, tokens[ti]))
+    return aligned
+
+
+def _transcribe_word_timestamps(
+    audio_path: Path,
+    opts: SubtitleOptions,
+) -> tuple[list[tuple[float, float, str]], list[list[tuple[float, float, str]]], bool]:
+    all_words, segment_groups, _, cached = _get_or_transcribe_whisper(
+        audio_path,
+        opts.model or "tiny.en",
+        opts.device or "cpu",
+        opts.compute_type or "float32",
+        opts.beam_size or 10,
+    )
+    return all_words, segment_groups, cached
+
+
+def _build_ass_animation_tag(
+    opts: SubtitleOptions,
+    width: int,
+    height: int,
+    start: float,
+    end: float,
+) -> str:
+    anim = (opts.animation or "none").lower()
+    if anim == "none":
+        return ""
+    dur_ms = max(40, min(1500, int(opts.animation_duration_ms or 150)))
+    cue_ms = max(60, round((end - start) * 1000))
+    eff_ms = min(dur_ms, max(40, cue_ms // 2))
+
+    if anim == "fade":
+        return f"{{\\fad({eff_ms},{eff_ms})}}"
+    if anim == "pop":
+        half_ms = max(20, eff_ms // 2)
+        return (
+            f"{{\\fscx75\\fscy75"
+            f"\\t(0,{half_ms},\\fscx110\\fscy110)"
+            f"\\t({half_ms},{eff_ms},\\fscx100\\fscy100)}}"
+        )
+    if anim == "slide_up":
+        position = (opts.position or "center").lower()
+        margin_v = 20 if position == "center" else (140 if height > width else 80)
+        x = width // 2
+        if position == "top":
+            y = margin_v
+        elif position == "bottom":
+            y = height - margin_v
+        else:
+            y = height // 2
+        offset = max(24, round(height * 0.03))
+        return f"{{\\fad({eff_ms},0)\\move({x},{y + offset},{x},{y},0,{eff_ms})}}"
+    if anim == "zoom":
+        return f"{{\\fscx85\\fscy85\\t(0,{cue_ms},\\fscx108\\fscy108)}}"
+    return ""
+
+
+def _pick_contrast_colors(rgb: tuple[float, float, float]) -> tuple[str, str]:
+    import colorsys
+
+    r, g, b = (max(0.0, min(255.0, float(c))) / 255.0 for c in rgb)
+    h, l, s = colorsys.rgb_to_hls(r, g, b)
+    stroke_hex = "#FFFFFF" if l >= 0.55 else "#000000"
+
+    if s < 0.12:
+        fg_hex = "#111111" if l >= 0.55 else "#FFFFFF"
+        return fg_hex, stroke_hex
+
+    comp_h = (h + 0.5) % 1.0
+    comp_s = max(0.82, min(1.0, s))
+    comp_l = 0.28 if l >= 0.55 else 0.72
+    cr, cg, cb = colorsys.hls_to_rgb(comp_h, comp_l, comp_s)
+    fg_hex = f"#{round(cr * 255):02X}{round(cg * 255):02X}{round(cb * 255):02X}"
+    return fg_hex, stroke_hex
+
+
+def _adjust_palette_color_for_bg(
+    palette_hex: str,
+    bg_rgb: tuple[float, float, float],
+) -> tuple[str, str]:
+    import colorsys
+
+    br, bg, bb = (max(0.0, min(255.0, float(c))) / 255.0 for c in bg_rgb)
+    _, bg_l, _ = colorsys.rgb_to_hls(br, bg, bb)
+    stroke_hex = "#FFFFFF" if bg_l >= 0.55 else "#000000"
+
+    value = (palette_hex or "#ffffff").strip().lstrip("#")
+    if len(value) == 3:
+        value = "".join(ch * 2 for ch in value)
+    if len(value) != 6:
+        value = "ffffff"
+    try:
+        pr = int(value[0:2], 16) / 255.0
+        pg = int(value[2:4], 16) / 255.0
+        pb = int(value[4:6], 16) / 255.0
+    except ValueError:
+        pr, pg, pb = 1.0, 1.0, 1.0
+
+    ph, pl, ps = colorsys.rgb_to_hls(pr, pg, pb)
+    if ps < 0.08:
+        # Neutral palette color (white/black/gray): snap to strong light/dark contrast.
+        fg_hex = "#111111" if bg_l >= 0.55 else "#FFFFFF"
+        return fg_hex, stroke_hex
+
+    target_l = min(pl, 0.30) if bg_l >= 0.55 else max(pl, 0.70)
+    target_s = max(0.78, min(1.0, ps))
+    cr, cg, cb = colorsys.hls_to_rgb(ph, target_l, target_s)
+    fg_hex = f"#{round(cr * 255):02X}{round(cg * 255):02X}{round(cb * 255):02X}"
+    return fg_hex, stroke_hex
+
+
+def _generate_auto_palette(cue_colors: list[tuple[float, float, float]]) -> list[str]:
+    import colorsys
+
+    if not cue_colors:
+        return ["#FFFFFF", "#FFE600", "#00F0FF"]
+    avg_r = sum(c[0] for c in cue_colors) / len(cue_colors)
+    avg_g = sum(c[1] for c in cue_colors) / len(cue_colors)
+    avg_b = sum(c[2] for c in cue_colors) / len(cue_colors)
+    h, l, s = colorsys.rgb_to_hls(avg_r / 255.0, avg_g / 255.0, avg_b / 255.0)
+
+    if s < 0.12:
+        if l >= 0.55:
+            return ["#111111", "#D90429", "#0057D9"]
+        return ["#FFFFFF", "#FFE600", "#00F0FF"]
+
+    comp_h = (h + 0.5) % 1.0
+    target_l = 0.28 if l >= 0.55 else 0.72
+    target_s = max(0.85, min(1.0, s))
+    palette: list[str] = []
+    # Split-complementary triad centered on the complementary hue.
+    for offset in (0.0, 0.10, -0.10):
+        cr, cg, cb = colorsys.hls_to_rgb((comp_h + offset) % 1.0, target_l, target_s)
+        palette.append(f"#{round(cr * 255):02X}{round(cg * 255):02X}{round(cb * 255):02X}")
+    return palette
+
+
+def _sample_average_colors_for_cues(
+    background_path: Path,
+    entries: list[tuple[float, float, str]],
+    position: str,
+) -> list[tuple[float, float, float]]:
+    if not entries or not background_path.is_file():
+        return [(128.0, 128.0, 128.0) for _ in entries]
+    try:
+        import math
+        from moviepy.editor import VideoFileClip
+
+        clip = VideoFileClip(str(background_path), audio=False)
+        duration = max(0.001, float(clip.duration or 0.001))
+        pos = (position or "center").lower()
+        colors: list[tuple[float, float, float]] = []
+        for start, end, _ in entries:
+            span = max(0.0, float(end) - float(start))
+            sample_count = max(1, min(6, math.ceil(span * 4)))
+            if sample_count == 1:
+                times = [float(start) + span * 0.5]
+            else:
+                step = span / sample_count
+                times = [float(start) + (i + 0.5) * step for i in range(sample_count)]
+
+            r_sum = g_sum = b_sum = 0.0
+            for raw_t in times:
+                t = raw_t % duration
+                frame = clip.get_frame(t)
+                h = frame.shape[0]
+                if pos == "top":
+                    band = frame[: max(1, h // 3), ::16, :3]
+                elif pos == "bottom":
+                    band = frame[max(0, (2 * h) // 3) :, ::16, :3]
+                else:
+                    band = frame[h // 3 : max(h // 3 + 1, (2 * h) // 3), ::16, :3]
+                avg = band[::16].mean(axis=(0, 1))
+                r_sum += float(avg[0])
+                g_sum += float(avg[1])
+                b_sum += float(avg[2])
+
+            n = float(len(times))
+            colors.append((r_sum / n, g_sum / n, b_sum / n))
+        clip.close()
+        return colors
+    except Exception:
+        return [(0.0, 0.0, 0.0) for _ in entries]
+
+
+def _build_ass_color_override(fg_hex: str, stroke_hex: str | None = None) -> str:
+    fg_ass = _hex_to_ass_color(fg_hex, alpha=0).replace("&H00", "&H")
+    if stroke_hex:
+        stroke_ass = _hex_to_ass_color(stroke_hex, alpha=0).replace("&H00", "&H")
+        return f"{{\\1c{fg_ass}&\\3c{stroke_ass}&}}"
+    return f"{{\\1c{fg_ass}&}}"
+
+
+def _normalize_subtitle_timings(
+    entries: list[tuple[float, float, str]],
+    max_duration: float | None = None,
+    min_dur: float = 0.12,
+) -> list[tuple[float, float, str]]:
+    if not entries:
+        return []
+
+    items = [[max(0.0, float(s)), max(0.0, float(e)), text] for s, e, text in entries]
+    if max_duration is not None and max_duration > 0:
+        for item in items:
+            item[0] = min(item[0], max(0.0, max_duration - 0.05))
+            item[1] = min(item[1], max_duration)
+
+    # First pass: ensure every entry has start <= end and zero overlap with next.
+    for i in range(len(items) - 1):
+        curr_s, curr_e, _ = items[i]
+        next_s, next_e, _ = items[i + 1]
+        if curr_e > next_s:
+            # Overlap: try to give both cues readable durations without colliding.
+            curr_dur = curr_e - curr_s
+            next_dur = next_e - next_s
+            if curr_dur < min_dur and next_dur > min_dur:
+                # Borrow just enough from the start of the next cue.
+                needed = min(min_dur - curr_dur, next_dur - min_dur)
+                items[i][1] = curr_s + curr_dur + needed
+                items[i + 1][0] = items[i][1]
+            else:
+                items[i][1] = next_s
+                if items[i][1] < items[i][0]:
+                    items[i][1] = items[i][0]
+        elif next_s - curr_s < min_dur and curr_e - curr_s < min_dur and next_e - next_s > min_dur * 2:
+            # Zero-length word touching the next word: borrow a small slice.
+            target_end = min(curr_s + min_dur, next_e - min_dur)
+            if target_end > items[i][1]:
+                items[i][1] = target_end
+                items[i + 1][0] = max(items[i + 1][0], target_end)
+
+    # Second pass: handle any remaining zero-duration cues by borrowing from the previous cue.
+    for i in range(1, len(items)):
+        curr_s, curr_e, _ = items[i]
+        prev_s, prev_e, _ = items[i - 1]
+        if curr_e - curr_s < min_dur and prev_e - prev_s > min_dur * 2:
+            needed = min(min_dur - (curr_e - curr_s), (prev_e - prev_s) - min_dur)
+            new_start = curr_s - needed
+            items[i - 1][1] = min(prev_e, new_start)
+            items[i][0] = new_start
+
+    # Final strict non-overlap clamp & rounding safety (centisecond precision for ASS).
+    result: list[tuple[float, float, str]] = []
+    for i, (s, e, text) in enumerate(items):
+        s_cs = round(s * 100) / 100.0
+        e_cs = round(e * 100) / 100.0
+        if i > 0 and s_cs < result[-1][1]:
+            s_cs = result[-1][1]
+        if e_cs <= s_cs:
+            e_cs = s_cs + 0.05
+        if max_duration is not None and max_duration > 0:
+            e_cs = min(e_cs, round(max_duration * 100) / 100.0)
+        result.append((s_cs, e_cs, text))
+
+    # Ensure rounding didn't re-introduce an overlap with the next cue.
+    for i in range(len(result) - 1):
+        s, e, text = result[i]
+        next_s = result[i + 1][0]
+        if e > next_s:
+            result[i] = (s, next_s, text)
+
+    return result
+
+
+def _build_ass_file(
+    entries: list[tuple[float, float, str]],
+    width: int,
+    height: int,
+    opts: SubtitleOptions,
+    output_path: Path,
+    background_path: Path | None = None,
+    max_duration: float | None = None,
+) -> None:
+    entries = _normalize_subtitle_timings(entries, max_duration=max_duration)
+    font_name = (opts.font or "Arial").replace(",", " ").strip() or "Arial"
+    font_size = max(12, min(200, int(opts.font_size or 64)))
+    position = (opts.position or "center").lower()
+    alignment = {"top": 8, "center": 5, "bottom": 2}.get(position, 5)
+    margin_v = 20 if position == "center" else (140 if height > width else 80)
+    margin_lr = 60
+
+    transparent_bg = bool(opts.transparent_background or opts.auto_color)
+    primary_color = _hex_to_ass_color(opts.foreground, alpha=0)
+    if transparent_bg:
+        border_style = 1
+        if opts.transparent_stroke and not opts.auto_color:
+            outline_width = 0.0
+            outline_color = _hex_to_ass_color(opts.stroke_color, alpha=255)
+        else:
+            outline_width = max(2.0 if opts.auto_color else 0.0, float(opts.stroke_width or 0))
+            outline_color = _hex_to_ass_color(opts.stroke_color, alpha=0)
+        back_color = _hex_to_ass_color("#000000", alpha=255)
     else:
-        render_jobs[job_id].update(status="error", error="\n".join(verbose_lines[-10:]) or "Render failed")
+        border_style = 3
+        outline_width = max(6.0, float(opts.stroke_width or 0))
+        outline_color = _hex_to_ass_color(opts.background, alpha=0)
+        back_color = _hex_to_ass_color(opts.background, alpha=0)
+
+    header = "\n".join(
+        [
+            "[Script Info]",
+            "ScriptType: v4.00+",
+            f"PlayResX: {width}",
+            f"PlayResY: {height}",
+            "WrapStyle: 0",
+            "ScaledBorderAndShadow: yes",
+            "",
+            "[V4+ Styles]",
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+            f"Style: Default,{font_name},{font_size},{primary_color},{primary_color},{outline_color},{back_color},1,0,0,0,100,100,0,0,{border_style},{outline_width:.1f},0,{alignment},{margin_lr},{margin_lr},{margin_v},1",
+            "",
+            "[Events]",
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+        ]
+    )
+
+    cue_colors: list[tuple[float, float, float]] = []
+    need_bg_sample = (opts.auto_color or opts.auto_palette) and background_path is not None
+    if need_bg_sample and background_path is not None:
+        cue_colors = _sample_average_colors_for_cues(background_path, entries, position)
+
+    if opts.auto_palette:
+        palette = _generate_auto_palette(cue_colors)
+    else:
+        palette = [c.strip() for c in (opts.palette or []) if c and c.strip()]
+
+    lines = [header]
+    for idx, (start, end, text) in enumerate(entries):
+        cleaned = _escape_ass_text(text)
+        if not cleaned:
+            continue
+        color_tag = ""
+        has_bg = idx < len(cue_colors)
+        if opts.cycle_colors and palette:
+            base_hex = palette[idx % len(palette)]
+            if opts.auto_color and has_bg:
+                fg_hex, stroke_hex = _adjust_palette_color_for_bg(base_hex, cue_colors[idx])
+                color_tag = _build_ass_color_override(fg_hex, stroke_hex)
+            else:
+                color_tag = _build_ass_color_override(base_hex)
+        elif opts.auto_color and has_bg:
+            fg_hex, stroke_hex = _pick_contrast_colors(cue_colors[idx])
+            color_tag = _build_ass_color_override(fg_hex, stroke_hex)
+        elif opts.auto_palette and palette:
+            color_tag = _build_ass_color_override(palette[idx % len(palette)])
+        anim_tag = _build_ass_animation_tag(opts, width, height, start, end)
+        lines.append(
+            f"Dialogue: 0,{_format_ass_timestamp(start)},{_format_ass_timestamp(end)},Default,,0,0,0,,{anim_tag}{color_tag}{cleaned}"
+        )
+
+    output_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+PREFERRED_VIDEO_CODECS: list[tuple[str, str]] = [
+    ("libx264", "H.264 (libx264) — recommended"),
+    ("libx265", "H.265 / HEVC (libx265)"),
+    ("libvpx-vp9", "VP9 (libvpx-vp9)"),
+    ("libaom-av1", "AV1 (libaom-av1)"),
+    ("h264_nvenc", "H.264 NVENC (hardware)"),
+    ("hevc_nvenc", "H.265 NVENC (hardware)"),
+    ("av1_nvenc", "AV1 NVENC (hardware)"),
+    ("h264_qsv", "H.264 QuickSync (hardware)"),
+    ("hevc_qsv", "H.265 QuickSync (hardware)"),
+    ("h264_amf", "H.264 AMF (hardware)"),
+    ("hevc_amf", "H.265 AMF (hardware)"),
+    ("mpeg4", "MPEG-4 (mpeg4)"),
+]
+
+PREFERRED_AUDIO_CODECS: list[tuple[str, str]] = [
+    ("aac", "AAC (aac) — recommended"),
+    ("libopus", "Opus (libopus)"),
+    ("libmp3lame", "MP3 (libmp3lame)"),
+    ("flac", "FLAC (flac)"),
+    ("ac3", "AC-3 (ac3)"),
+    ("eac3", "E-AC-3 (eac3)"),
+    ("libvorbis", "Vorbis (libvorbis)"),
+    ("pcm_s16le", "PCM 16-bit (pcm_s16le)"),
+]
+
+LEGACY_CODEC_ALIASES = {
+    "h264": "libx264",
+    "h265": "libx265",
+    "vp9": "libvpx-vp9",
+    "av1": "libaom-av1",
+}
+
+
+def _list_ffmpeg_encoders() -> tuple[set[str], set[str]]:
+    import imageio_ffmpeg
+
+    result = subprocess.run(
+        [imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-encoders"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    video: set[str] = set()
+    audio: set[str] = set()
+    for line in result.stdout.splitlines():
+        s = line.strip()
+        if len(s) > 8 and s[0] in ("V", "A"):
+            parts = s.split()
+            if len(parts) >= 2:
+                if s[0] == "V":
+                    video.add(parts[1])
+                else:
+                    audio.add(parts[1])
+    return video, audio
+
+
+@app.get("/api/render/codecs")
+def render_codecs() -> dict[str, Any]:
+    try:
+        avail_video, avail_audio = _list_ffmpeg_encoders()
+    except Exception as exc:
+        return {
+            "video_codecs": [
+                {"id": "libx264", "label": "H.264 (libx264) — recommended"},
+                {"id": "libx265", "label": "H.265 / HEVC (libx265)"},
+                {"id": "libvpx-vp9", "label": "VP9 (libvpx-vp9)"},
+            ],
+            "audio_codecs": [
+                {"id": "aac", "label": "AAC (aac) — recommended"},
+                {"id": "libmp3lame", "label": "MP3 (libmp3lame)"},
+                {"id": "libopus", "label": "Opus (libopus)"},
+            ],
+            "recommended": {
+                "video": "libx264",
+                "audio": "aac",
+                "note": "Recommended: libx264 + aac for best compatibility across browsers, phones, TikTok/Reels/Shorts, and YouTube.",
+            },
+            "error": str(exc),
+        }
+
+    video_list = [
+        {"id": cid, "label": label}
+        for cid, label in PREFERRED_VIDEO_CODECS
+        if cid in avail_video
+    ]
+    audio_list = [
+        {"id": cid, "label": label}
+        for cid, label in PREFERRED_AUDIO_CODECS
+        if cid in avail_audio
+    ]
+    return {
+        "video_codecs": video_list,
+        "audio_codecs": audio_list,
+        "recommended": {
+            "video": "libx264" if "libx264" in avail_video else (video_list[0]["id"] if video_list else "libx264"),
+            "audio": "aac" if "aac" in avail_audio else (audio_list[0]["id"] if audio_list else "aac"),
+            "note": "Recommended: libx264 + aac for best compatibility across browsers, phones, TikTok/Reels/Shorts, and YouTube.",
+        },
+    }
+
+
+def _sanitize_filename(name: str) -> str:
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", name).strip(" .")
+    return cleaned or "video"
+
+
+def _resolve_render_output_path(payload: RenderStart, job_id: str) -> Path:
+    base_dir = (
+        Path(payload.output_dir).expanduser()
+        if payload.output_dir and payload.output_dir.strip()
+        else (DATA_ROOT / "renders")
+    )
+    if not base_dir.is_absolute():
+        base_dir = (ROOT / base_dir).resolve()
+    else:
+        base_dir = base_dir.resolve()
+    template = (payload.filename_template or "").strip()
+    if not template:
+        return base_dir / f"{job_id}.mp4"
+    now = datetime.now()
+    safe_project = _sanitize_filename(payload.project_name or "project")
+    stem = (
+        template
+        .replace("{project}", safe_project)
+        .replace("{date}", now.strftime("%Y-%m-%d"))
+        .replace("{time}", now.strftime("%H-%M-%S"))
+        .replace("{job_id}", job_id[:8])
+        .replace("{orientation}", payload.orientation or "portrait")
+    )
+    if stem.lower().endswith(".mp4"):
+        stem = stem[:-4]
+    return base_dir / f"{_sanitize_filename(stem)}.mp4"
+
+
+def _unique_output_path(path: Path) -> Path:
+    if not path.exists():
+        return path
+    idx = 1
+    while True:
+        candidate = path.with_name(f"{path.stem}_{idx}{path.suffix}")
+        if not candidate.exists():
+            return candidate
+        idx += 1
+
+
+def run_render(job_id: str, payload: RenderStart, output_override: Path | None = None) -> None:
+    try:
+        import imageio_ffmpeg
+        from moviepy.editor import AudioFileClip
+
+        background = Path(payload.background_path).resolve()
+        audio = Path(payload.audio_path).resolve()
+        if not background.is_file():
+            render_jobs[job_id].update(status="error", error="Background file not found")
+            return
+        if not audio.is_file():
+            render_jobs[job_id].update(status="error", error="Voice file not found")
+            return
+
+        audio_clip = AudioFileClip(str(audio))
+        duration = audio_clip.duration
+        audio_clip.close()
+        codec = LEGACY_CODEC_ALIASES.get(payload.codec, payload.codec) or "libx264"
+        audio_codec = payload.audio_codec or "aac"
+        crf = {"draft": "28", "standard": "23", "high": "18"}[payload.quality]
+        width, height = ((1080, 1920) if payload.orientation == "portrait" else (1920, 1080))
+        output = (output_override or _resolve_render_output_path(payload, job_id)).resolve()
+        output.parent.mkdir(parents=True, exist_ok=True)
+
+        vf = f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}"
+        log: list[str] = []
+        ass_path: Path | None = None
+
+        if payload.subtitles and payload.subtitles.enabled:
+            log.append("Loading Whisper subtitle timestamps...")
+            render_jobs[job_id].update(status="running", progress=0, log=list(log))
+            all_words, segment_groups, cached = _transcribe_word_timestamps(audio, payload.subtitles)
+            log.append(
+                "Using cached Whisper timestamps."
+                if cached
+                else "Transcribed and cached Whisper timestamps."
+            )
+            subtitle_words = all_words
+            subtitle_segments = segment_groups
+            if payload.subtitles.text and payload.subtitles.text.strip():
+                aligned = _align_text_to_whisper_words(payload.subtitles.text.strip(), all_words)
+                if aligned:
+                    subtitle_words = aligned
+                    if len(aligned) == len(all_words):
+                        idx = 0
+                        rebuilt_segments = []
+                        for grp in segment_groups:
+                            rebuilt_segments.append(aligned[idx : idx + len(grp)])
+                            idx += len(grp)
+                        subtitle_segments = rebuilt_segments
+                    else:
+                        subtitle_segments = []
+            entries = _group_subtitle_words(
+                subtitle_words,
+                subtitle_segments,
+                payload.subtitles.grouping,
+                payload.subtitles.words_per_group,
+            )
+            if entries:
+                ass_path = output.with_suffix(".ass")
+                _build_ass_file(
+                    entries,
+                    width,
+                    height,
+                    payload.subtitles,
+                    ass_path,
+                    background_path=background,
+                    max_duration=duration,
+                )
+                vf = f"{vf},ass={ass_path.name}"
+                log.append(f"Generated {len(entries)} subtitle cues.")
+            else:
+                log.append("No speech detected for subtitles; continuing without subtitles.")
+
+        log.append("Starting FFmpeg render...")
+        render_jobs[job_id].update(status="running", progress=0, log=list(log))
+        command = [
+            imageio_ffmpeg.get_ffmpeg_exe(),
+            "-stream_loop", "-1", "-i", str(background),
+            "-i", str(audio),
+            "-t", str(duration),
+            "-vf", vf,
+            "-c:v", codec,
+        ]
+        if codec in ("libx264", "libx265", "libvpx-vp9", "libaom-av1"):
+            command.extend(["-crf", crf])
+        if codec in ("libx264", "libx265"):
+            command.extend(["-preset", "ultrafast" if payload.quality == "draft" else "medium"])
+        command.extend([
+            "-c:a", audio_codec,
+            "-shortest",
+            "-progress", "pipe:1",
+            "-nostats",
+            "-y", str(output),
+        ])
+        stderr_file = tempfile.TemporaryFile(mode="w+", encoding="utf-8")
+        process = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=stderr_file,
+            text=True,
+            cwd=str(output.parent),
+        )
+        assert process.stdout
+        for line in process.stdout:
+            if line.startswith("out_time_us="):
+                try:
+                    elapsed = int(line.strip().split("=", 1)[1]) / 1_000_000
+                    render_jobs[job_id]["progress"] = min(99, int(elapsed / duration * 100))
+                except Exception:
+                    pass
+        process.wait()
+        if ass_path is not None and not payload.keep_ass_file:
+            ass_path.unlink(missing_ok=True)
+        stderr_file.seek(0)
+        verbose_lines = [line.rstrip() for line in stderr_file.readlines()[-30:] if line.rstrip()]
+        stderr_file.close()
+        render_jobs[job_id]["log"] = (render_jobs[job_id].get("log") or [])[-10:] + verbose_lines[-20:]
+        if process.returncode == 0:
+            render_jobs[job_id].update(status="done", progress=100, output=str(output))
+            if payload.project_id:
+                try:
+                    with connect() as connection:
+                        exists = connection.execute(
+                            "SELECT id FROM projects WHERE id = ?",
+                            (payload.project_id,),
+                        ).fetchone()
+                        if exists is not None:
+                            row = connection.execute(
+                                "SELECT COALESCE(MAX(version), 0) + 1 AS next_ver FROM artifacts WHERE project_id = ? AND stage = 'render'",
+                                (payload.project_id,),
+                            ).fetchone()
+                            next_ver = int(row["next_ver"]) if row else 1
+                            connection.execute(
+                                """
+                                INSERT INTO artifacts (
+                                    id, project_id, stage, kind, path, version, metadata_json, created_at
+                                ) VALUES (?, ?, 'render', 'video', ?, ?, ?, ?)
+                                """,
+                                (
+                                    str(uuid.uuid4()),
+                                    payload.project_id,
+                                    str(output),
+                                    next_ver,
+                                    json.dumps({
+                                        "codec": codec,
+                                        "audio_codec": audio_codec,
+                                        "quality": payload.quality,
+                                        "orientation": payload.orientation,
+                                        "filename": output.name,
+                                    }),
+                                    utc_now(),
+                                ),
+                            )
+                except Exception:
+                    pass
+        else:
+            render_jobs[job_id].update(status="error", error="\n".join(verbose_lines[-10:]) or "Render failed")
+    except Exception as exc:
+        log = list(render_jobs[job_id].get("log") or [])
+        log.append(f"Render error: {exc}")
+        render_jobs[job_id].update(status="error", error=str(exc), log=log)
 
 
 @app.post("/api/render/start")
 def start_render(payload: RenderStart) -> dict[str, Any]:
     job_id = str(uuid.uuid4())
-    render_jobs[job_id] = {"status": "queued", "progress": 0, "output": None, "error": None, "log": []}
-    thread = threading.Thread(target=run_render, args=(job_id, payload), daemon=True)
+    target_path = _resolve_render_output_path(payload, job_id)
+    if target_path.exists() and payload.filename_template.strip():
+        if payload.on_conflict == "rename":
+            target_path = _unique_output_path(target_path)
+        elif payload.on_conflict != "overwrite":
+            return {
+                "conflict": True,
+                "existing_path": str(target_path),
+                "suggested_path": str(_unique_output_path(target_path)),
+            }
+    render_jobs[job_id] = {
+        "status": "queued",
+        "progress": 0,
+        "output": None,
+        "target_path": str(target_path),
+        "error": None,
+        "log": [],
+    }
+    thread = threading.Thread(target=run_render, args=(job_id, payload, target_path), daemon=True)
     thread.start()
-    return {"job_id": job_id}
+    return {"job_id": job_id, "output_path": str(target_path)}
 
 
 @app.get("/api/render/{job_id}/events")
@@ -756,35 +1674,13 @@ def compare_transcript(payload: TranscriptCompare) -> dict[str, Any]:
     if not voice.is_file():
         raise HTTPException(status_code=404, detail="Voice audio file not found")
     try:
-        import av
-        original_av_open = av.open
-        if not getattr(original_av_open, "__rvm_compatible__", False):
-            def rvm_av_open(file, *args, **kwargs):
-                kwargs.pop("metadata_errors", None)
-                return original_av_open(file, *args, **kwargs)
-            rvm_av_open.__rvm_compatible__ = True
-            av.open = rvm_av_open
-
-        from faster_whisper import WhisperModel
-
-        model = WhisperModel(
+        all_words, _, whisper_text, cached = _get_or_transcribe_whisper(
+            voice,
             payload.model,
-            device=payload.device,
-            compute_type=payload.compute_type,
+            payload.device,
+            payload.compute_type,
+            payload.beam_size,
         )
-        segments, _ = model.transcribe(
-            str(voice),
-            beam_size=payload.beam_size,
-            language="en",
-            word_timestamps=True,
-        )
-        words = []
-        for segment in segments:
-            if segment.words:
-                words.extend(word.word.strip() for word in segment.words if word.word.strip())
-            else:
-                words.extend(segment.text.strip().split())
-        whisper_text = " ".join(words)
 
         import difflib
         import re
@@ -805,6 +1701,8 @@ def compare_transcript(payload: TranscriptCompare) -> dict[str, Any]:
             "whisper": whisper_text,
             "same": not conflicts,
             "conflicts": conflicts,
+            "cached": cached,
+            "word_count": len(all_words),
         }
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Transcript comparison failed: {exc}") from exc
@@ -831,6 +1729,89 @@ def row_to_artifact(row: sqlite3.Row) -> dict[str, Any]:
         "version": row["version"],
         "metadata": json.loads(row["metadata_json"]),
         "created_at": row["created_at"],
+    }
+
+
+CACHE_DIRS: dict[str, Path] = {
+    "voice": VOICE_CACHE,
+    "background": BACKGROUND_CACHE,
+    "preview": PREVIEW_CACHE,
+    "reddit_card": CARD_CACHE,
+    "whisper": WHISPER_CACHE,
+    "renders": DATA_ROOT / "renders",
+}
+
+
+@app.get("/api/cache/stats")
+def cache_stats() -> dict[str, Any]:
+    stats = []
+    total_bytes = 0
+    for kind, directory in CACHE_DIRS.items():
+        directory.mkdir(parents=True, exist_ok=True)
+        files = [p for p in directory.iterdir() if p.is_file()]
+        size_bytes = sum(p.stat().st_size for p in files)
+        total_bytes += size_bytes
+        stats.append({
+            "kind": kind,
+            "path": str(directory),
+            "files": len(files),
+            "bytes": size_bytes,
+        })
+    return {"caches": stats, "total_bytes": total_bytes}
+
+
+@app.post("/api/cache/clear")
+def cache_clear(payload: CacheClear) -> dict[str, Any]:
+    directory = CACHE_DIRS.get(payload.kind)
+    if directory is None:
+        raise HTTPException(status_code=404, detail="Unknown cache category")
+    deleted = 0
+    freed = 0
+    if directory.is_dir():
+        for path in directory.iterdir():
+            if path.is_file():
+                try:
+                    size = path.stat().st_size
+                    path.unlink(missing_ok=True)
+                    deleted += 1
+                    freed += size
+                except OSError:
+                    pass
+    return {"kind": payload.kind, "deleted": deleted, "freed_bytes": freed}
+
+
+@app.get("/api/health/details")
+def health_details() -> dict[str, Any]:
+    ffmpeg_path = None
+    ffmpeg_ok = False
+    try:
+        import imageio_ffmpeg
+
+        ffmpeg_path = imageio_ffmpeg.get_ffmpeg_exe()
+        ffmpeg_ok = bool(ffmpeg_path and Path(ffmpeg_path).is_file())
+    except Exception:
+        pass
+
+    piper_installed: list[str] = []
+    try:
+        from voices.piper import PiperTTS
+
+        piper_installed = [item["name"] for item in PiperTTS(" ").list_installed_voices()]
+    except Exception:
+        pass
+
+    kokoro_installed = (
+        Path.home() / ".cache" / "huggingface" / "hub" / "models--hexgrad--Kokoro-82M"
+    ).exists()
+
+    return {
+        "ffmpeg": {"ok": ffmpeg_ok, "path": ffmpeg_path},
+        "whisper_models": whisper_models()["models"],
+        "piper_installed": piper_installed,
+        "kokoro_installed": kokoro_installed,
+        "default_background": str(ROOT / "MinecraftVid.mp4"),
+        "default_background_exists": (ROOT / "MinecraftVid.mp4").is_file(),
+        "default_output_dir": str(DATA_ROOT / "renders"),
     }
 
 
@@ -864,13 +1845,68 @@ def capabilities() -> dict[str, Any]:
 
 @app.get("/api/subtitles/fonts")
 def subtitle_fonts() -> dict[str, Any]:
-    try:
-        import moviepy.editor as moviepy_editor
-        fonts = sorted(set(moviepy_editor.TextClip.list("font")))
-    except Exception as exc:
-        fonts = ["Arial", "Courier", "Times-New-Roman"]
-        return {"fonts": fonts, "error": str(exc)}
-    return {"fonts": fonts}
+    import sys
+
+    fonts: set[str] = set()
+    if sys.platform == "win32":
+        try:
+            import winreg
+
+            for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+                try:
+                    with winreg.OpenKey(
+                        root,
+                        r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts",
+                    ) as key:
+                        for i in range(winreg.QueryInfoKey(key)[1]):
+                            raw_name = winreg.EnumValue(key, i)[0]
+                            cleaned = re.sub(
+                                r"\s*\((?:TrueType|OpenType|All res)\)\s*$",
+                                "",
+                                raw_name,
+                                flags=re.I,
+                            )
+                            cleaned = re.sub(
+                                r"\s+(?:Bold Italic|Bold|Italic|Regular|Light|Medium|Semibold|SemiBold|Black|Thin|Extrabold|ExtraBold|Condensed)\s*$",
+                                "",
+                                cleaned,
+                                flags=re.I,
+                            )
+                            for part in cleaned.split("&"):
+                                part = part.strip()
+                                if part and not part.startswith("@"):
+                                    fonts.add(part)
+                except OSError:
+                    pass
+        except Exception:
+            pass
+
+    if not fonts:
+        try:
+            result = subprocess.run(
+                ["fc-list", ":", "family"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if result.returncode == 0:
+                for line in result.stdout.splitlines():
+                    for part in line.split(","):
+                        part = part.strip()
+                        if part:
+                            fonts.add(part)
+        except Exception:
+            pass
+
+    if not fonts:
+        try:
+            import moviepy.editor as moviepy_editor
+
+            fonts.update(moviepy_editor.TextClip.list("font"))
+        except Exception as exc:
+            return {"fonts": ["Arial", "Courier New", "Georgia", "Impact", "Verdana"], "error": str(exc)}
+
+    return {"fonts": sorted(fonts, key=str.lower)}
 
 
 @app.get("/api/setup")
@@ -936,32 +1972,40 @@ def load_source(payload: SourceLoad) -> dict[str, Any]:
             source = "reddit_url"
         else:
             config = read_config()
+            raw_subreddits = payload.subreddits.strip() or config["content"]["subreddits"]
             configured = [
                 item.strip().replace("r/", "")
-                for item in config["content"]["subreddits"].split("+")
+                for item in raw_subreddits.split("+")
                 if item.strip()
             ]
+            sort_by = payload.sort_by.strip() or config["content"]["sort_by"]
+            sub_limit = int(payload.submission_limit or config["content"]["submission_limit"] or 20)
+            use_multi = (
+                payload.use_multiple_subreddits
+                if payload.use_multiple_subreddits is not None
+                else config["content"]["use_multiple_subreddits"].lower() == "true"
+            )
             subreddit = payload.subreddit.strip().replace("r/", "") if payload.subreddit.strip() else ""
             if subreddit:
                 reddit.getSubmissionSubreddit(
                     subreddit,
-                    Sortby=config["content"]["sort_by"],
-                    limit=int(config["content"]["submission_limit"] or 20),
+                    Sortby=sort_by,
+                    limit=sub_limit,
                 )
             else:
                 if not configured:
                     raise HTTPException(
                         status_code=400,
-                        detail="No subreddits are configured in backend.ini.",
+                        detail="No subreddits are configured.",
                     )
                 subreddit_object = reddit.getRandomSubreddit(
                     List=configured,
-                    UseMulti=config["content"]["use_multiple_subreddits"].lower() == "true",
+                    UseMulti=use_multi,
                 )
                 reddit.getSubmissionSubreddit(
                     subreddit_object,
-                    Sortby=config["content"]["sort_by"],
-                    limit=int(config["content"]["submission_limit"] or 20),
+                    Sortby=sort_by,
+                    limit=sub_limit,
                 )
             source = "reddit_subreddit"
 
@@ -1134,6 +2178,33 @@ def register_artifact(project_id: str, payload: ArtifactCreate) -> dict[str, Any
             "SELECT * FROM artifacts WHERE id = ?", (artifact_id,)
         ).fetchone()
     return row_to_artifact(row)
+
+
+@app.get("/api/projects/{project_id}/renders")
+def list_project_renders(project_id: str) -> dict[str, Any]:
+    with connect() as connection:
+        project = connection.execute(
+            "SELECT id FROM projects WHERE id = ?", (project_id,)
+        ).fetchone()
+        if project is None:
+            raise HTTPException(status_code=404, detail="Project not found")
+        rows = connection.execute(
+            """
+            SELECT * FROM artifacts
+            WHERE project_id = ? AND stage = 'render' AND kind = 'video'
+            ORDER BY created_at DESC
+            """,
+            (project_id,),
+        ).fetchall()
+    renders = []
+    for row in rows:
+        item = row_to_artifact(row)
+        p = Path(item["path"])
+        item["exists"] = p.is_file()
+        item["size_bytes"] = p.stat().st_size if p.is_file() else 0
+        item["filename"] = item["metadata"].get("filename") or p.name
+        renders.append(item)
+    return {"renders": renders}
 
 
 @app.get("/api/projects/{project_id}/artifacts")

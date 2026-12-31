@@ -16,7 +16,7 @@
     { id: 'source', label: 'Source', description: 'Choose or reroll a Reddit post' },
     { id: 'narration', label: 'Narration', description: 'Edit the script and versions' },
     { id: 'voice', label: 'Voice', description: 'Generate or choose a voice track' },
-    { id: 'transcript_check', label: 'Transcript Check', description: 'Compare Whisper with narration' },
+    { id: 'transcript_check', label: 'Whisper Check', description: 'Compare Whisper with narration' },
     { id: 'background', label: 'Background', description: 'Choose or reroll footage' },
     { id: 'subtitles', label: 'Subtitles', description: 'Transcribe, edit, and style words' },
     { id: 'reddit_card', label: 'Reddit Card', description: 'Optional post intro image (beta)' },
@@ -30,16 +30,6 @@
   let error = $state('')
   let newProjectName = $state('')
   let customSourceText = $state('')
-  let setupOpen = $state(true)
-  let setupLoading = $state(true)
-  let setupInfo = $state<{
-    config_path: string
-    config_exists: boolean
-    config: Record<string, Record<string, string>>
-    dependencies: Record<string, unknown>
-  } | null>(null)
-  let setupSaving = $state(false)
-  let setupInstalling = $state(false)
   let sourceUrl = $state('')
   let sourceSubreddit = $state('')
   let sourceNotice = $state('')
@@ -79,6 +69,43 @@
   let backgroundLoading = $state(false)
   let backgroundSaveConfirm = $state(false)
   let backgroundSaved = $state(false)
+  let previewVisible = $state(true)
+  let sidebarOpen = $state(true)
+  let settingsOpen = $state(false)
+  let projectSubreddits = $state('')
+  let projectSortBy = $state('hot')
+  let projectSubmissionLimit = $state(20)
+  let projectUseMultiSubreddits = $state(true)
+  let projectBackgroundSource = $state('')
+  let projectOutputDir = $state('')
+  let projectFilenameTemplate = $state('')
+  let projectKeepAss = $state(true)
+  let cacheStats = $state<{ kind: string; path: string; files: number; bytes: number }[]>([])
+  let cacheTotalBytes = $state(0)
+  let cacheLoading = $state(false)
+  let healthDetails = $state<{
+    ffmpeg: { ok: boolean; path: string | null }
+    whisper_models: { id: string; installed: boolean; status: string }[]
+    piper_installed: string[]
+    kokoro_installed: boolean
+    default_background: string
+    default_background_exists: boolean
+    default_output_dir: string
+  } | null>(null)
+  let renderConflict = $state<{ existing_path: string; suggested_path: string } | null>(null)
+  let historyOpen = $state(false)
+  let historyLoading = $state(false)
+  let renderHistory = $state<{
+    id: string
+    filename: string
+    path: string
+    version: number
+    created_at: string
+    exists: boolean
+    size_bytes: number
+    metadata: Record<string, any>
+  }[]>([])
+  let selectedHistoryId = $state('')
   let previewOrientation = $state<'portrait' | 'landscape'>('portrait')
   let sidePreviewUrl = $state('')
   let sidePreviewLoading = $state(false)
@@ -105,7 +132,51 @@
   let subtitleStrokeColor = $state('#000000')
   let subtitlePosition = $state('center')
   let subtitleMethod = $state('caption')
+  let subtitleAnimation = $state<'none' | 'fade' | 'pop' | 'slide_up' | 'zoom'>('none')
+  let subtitleAnimationDuration = $state(150)
+  let subtitleAutoColor = $state(false)
+  let subtitleCycleColors = $state(false)
+  let subtitleAutoPalette = $state(false)
+  let subtitlePalette = $state<string[]>(['#ffffff', '#ffe600', '#00f0ff'])
+
+  function toggleAutoSubtitleColor() {
+    subtitleAutoColor = !subtitleAutoColor
+    if (subtitleAutoColor) {
+      subtitleTransparentBackground = true
+    }
+  }
+
+  function toggleCycleSubtitleColors() {
+    subtitleCycleColors = !subtitleCycleColors
+  }
+
+  function toggleAutoPalette() {
+    subtitleAutoPalette = !subtitleAutoPalette
+    if (subtitleAutoPalette) {
+      subtitleCycleColors = true
+    }
+  }
+
+  function addPaletteColor() {
+    subtitlePalette = [...subtitlePalette, '#ff6ec7']
+  }
+
+  function removePaletteColor(index: number) {
+    if (subtitlePalette.length <= 1) return
+    subtitlePalette = subtitlePalette.filter((_, idx) => idx !== index)
+  }
+
+  function updatePaletteColor(index: number, value: string) {
+    subtitlePalette = subtitlePalette.map((color, idx) => idx === index ? value : color)
+  }
   let whisperModel = $state('tiny.en')
+  let whisperModels = $state<{ id: string; installed: boolean; status: string }[]>([
+    { id: 'tiny.en', installed: false, status: '(-)' },
+    { id: 'base.en', installed: false, status: '(-)' },
+    { id: 'small.en', installed: false, status: '(-)' },
+    { id: 'medium.en', installed: false, status: '(-)' },
+    { id: 'large-v3', installed: false, status: '(-)' },
+  ])
   let whisperDevice = $state('cpu')
   let whisperCompute = $state('float32')
   let whisperBeam = $state(10)
@@ -125,7 +196,19 @@
   let autosaveTimer: ReturnType<typeof setTimeout> | undefined
   let autosaveProjectId = ''
   let overwriteConfirm = $state(false)
-  let renderCodec = $state('h264')
+  let renderCodec = $state('libx264')
+  let renderAudioCodec = $state('aac')
+  let renderVideoCodecs = $state<{ id: string; label: string }[]>([
+    { id: 'libx264', label: 'H.264 (libx264) — recommended' },
+    { id: 'libx265', label: 'H.265 / HEVC (libx265)' },
+    { id: 'libvpx-vp9', label: 'VP9 (libvpx-vp9)' },
+  ])
+  let renderAudioCodecs = $state<{ id: string; label: string }[]>([
+    { id: 'aac', label: 'AAC (aac) — recommended' },
+    { id: 'libmp3lame', label: 'MP3 (libmp3lame)' },
+    { id: 'libopus', label: 'Opus (libopus)' },
+  ])
+  let renderCodecNote = $state('Recommended: libx264 + aac for best compatibility across browsers, phones, TikTok/Reels/Shorts, and YouTube.')
   let renderQuality = $state('standard')
   let renderHeight = $state(1080)
   let renderProgress = $state(0)
@@ -133,10 +216,80 @@
   let renderJobId = $state('')
   let renderLog = $state<string[]>([])
 
-  async function startRender() {
+  function formatBytes(bytes: number) {
+    if (bytes < 1024) return `${bytes} B`
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+    if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
+  }
+
+  async function loadCacheStats() {
+    cacheLoading = true
+    try {
+      const result = await request('/api/cache/stats')
+      cacheStats = result.caches ?? []
+      cacheTotalBytes = result.total_bytes ?? 0
+    } catch {
+      // Leave previous cache stats in place.
+    } finally {
+      cacheLoading = false
+    }
+  }
+
+  async function clearCacheCategory(kind: string) {
+    try {
+      await request('/api/cache/clear', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kind }),
+      })
+      await loadCacheStats()
+    } catch (cause) {
+      error = cause instanceof Error ? cause.message : 'Could not clear cache'
+    }
+  }
+
+  async function loadHealthDetails() {
+    try {
+      healthDetails = await request('/api/health/details')
+    } catch {
+      // Keep health details optional.
+    }
+  }
+
+  async function openProjectSettings() {
+    settingsOpen = true
+    await Promise.all([loadCacheStats(), loadHealthDetails()])
+  }
+
+  async function openRenderHistory() {
+    if (!activeProject) return
+    historyOpen = true
+    historyLoading = true
+    try {
+      const result = await request(`/api/projects/${activeProject.id}/renders`)
+      renderHistory = result.renders ?? []
+      if (!selectedHistoryId && renderHistory.length) {
+        selectedHistoryId = renderHistory.find((item) => item.exists)?.id ?? renderHistory[0].id
+      }
+    } catch (cause) {
+      error = cause instanceof Error ? cause.message : 'Could not load render history'
+    } finally {
+      historyLoading = false
+    }
+  }
+
+  async function startRender(onConflict: '' | 'overwrite' | 'rename' = '') {
+    renderConflict = null
     renderStatus = 'Starting render process'
     renderProgress = 0
+    renderLog = []
     try {
+      const resolvedText = transcriptResolved === 'manual'
+        ? transcriptManual
+        : transcriptResolved === 'whisper'
+          ? transcriptWhisper
+          : (transcriptNarration || narrationText)
       const result = await request('/api/render/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -145,19 +298,61 @@
           audio_path: voiceUrl.replace('/api/cache/file/voice/', 'backend/.data/cache/voice/'),
           orientation: backgroundMode,
           codec: renderCodec,
+          audio_codec: renderAudioCodec,
           quality: renderQuality,
+          output_dir: projectOutputDir,
+          filename_template: projectFilenameTemplate,
+          project_name: activeProject?.name ?? 'project',
+          project_id: activeProject?.id ?? '',
+          keep_ass_file: projectKeepAss,
+          on_conflict: onConflict,
+          subtitles: {
+            enabled: true,
+            text: resolvedText,
+            model: whisperModel,
+            device: whisperDevice,
+            compute_type: whisperCompute,
+            beam_size: whisperBeam,
+            grouping: subtitleGrouping,
+            words_per_group: subtitleWordsPerGroup,
+            font: subtitleFont,
+            font_size: subtitleSize,
+            foreground: subtitleForeground,
+            background: subtitleBackground,
+            transparent_background: subtitleTransparentBackground,
+            stroke_color: subtitleStrokeColor,
+            stroke_width: subtitleStrokeWidth,
+            transparent_stroke: subtitleTransparentStroke,
+            position: subtitlePosition,
+            animation: subtitleAnimation,
+            animation_duration_ms: subtitleAnimationDuration,
+            auto_color: subtitleAutoColor,
+            cycle_colors: subtitleCycleColors,
+            auto_palette: subtitleAutoPalette,
+            palette: subtitlePalette,
+          },
         }),
       })
+      if (result.conflict) {
+        renderStatus = ''
+        renderConflict = {
+          existing_path: result.existing_path,
+          suggested_path: result.suggested_path,
+        }
+        return
+      }
       renderJobId = result.job_id
       const events = new EventSource(`/api/render/${renderJobId}/events`)
       events.onmessage = (event) => {
         const job = JSON.parse(event.data)
         renderLog = job.log ?? renderLog
         renderStatus = job.status === 'running'
-          ? 'Encoding video'
+          ? (job.log?.[job.log.length - 1] ?? 'Encoding video')
           : job.status === 'queued'
             ? 'Queued'
-            : job.status
+            : job.status === 'error'
+              ? (job.error ?? 'Render failed')
+              : job.status
         renderProgress = job.progress ?? 0
         if (job.status === 'done' || job.status === 'error') events.close()
       }
@@ -265,6 +460,40 @@
     }
   }
 
+  async function loadWhisperModels() {
+    try {
+      const result = await request('/api/whisper/models')
+      if (Array.isArray(result.models) && result.models.length) {
+        whisperModels = result.models
+      }
+    } catch {
+      // Keep the default model list if status cannot be loaded.
+    }
+  }
+
+  async function loadRenderCodecs() {
+    try {
+      const result = await request('/api/render/codecs')
+      if (Array.isArray(result.video_codecs) && result.video_codecs.length) {
+        renderVideoCodecs = result.video_codecs
+        if (!renderVideoCodecs.some((c) => c.id === renderCodec)) {
+          renderCodec = result.recommended?.video ?? renderVideoCodecs[0].id
+        }
+      }
+      if (Array.isArray(result.audio_codecs) && result.audio_codecs.length) {
+        renderAudioCodecs = result.audio_codecs
+        if (!renderAudioCodecs.some((c) => c.id === renderAudioCodec)) {
+          renderAudioCodec = result.recommended?.audio ?? renderAudioCodecs[0].id
+        }
+      }
+      if (result.recommended?.note) {
+        renderCodecNote = result.recommended.note
+      }
+    } catch {
+      // Keep default codec options if unavailable.
+    }
+  }
+
   function syncVoiceSelection() {
     const choices = voiceOptions.voices_by_backend[voiceBackend] ?? voiceOptions.voices
     if (!choices.some((voice) => voice.id === voiceId)) {
@@ -346,7 +575,10 @@
       const result = await request('/api/background/generate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ audio_path: voiceUrl ? voiceUrl.replace('/api/cache/file/voice/', 'backend/.data/cache/voice/') : '' }),
+        body: JSON.stringify({
+          audio_path: voiceUrl ? voiceUrl.replace('/api/cache/file/voice/', 'backend/.data/cache/voice/') : '',
+          source_path: projectBackgroundSource.trim(),
+        }),
       })
       backgroundHistory = reroll ? [...backgroundHistory.slice(0, backgroundIndex + 1), result.url] : [result.url]
       backgroundIndex = backgroundHistory.length - 1
@@ -492,69 +724,8 @@
       error = cause instanceof Error ? cause.message : 'Transcript comparison failed'
     } finally {
       transcriptLoading = false
+      loadWhisperModels()
     }
-  }
-
-  async function loadSetup(forceOpen = false) {
-    try {
-      const info = await request('/api/setup')
-      setupInfo = info
-      setupOpen = forceOpen || !info.config_exists
-    } catch (cause) {
-      error = cause instanceof Error ? cause.message : 'Could not load setup'
-    } finally {
-      setupLoading = false
-    }
-  }
-
-  async function saveSetup() {
-    if (!setupInfo) return
-    setupSaving = true
-    try {
-      setupInfo = await request('/api/setup/config', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ values: setupInfo.config }),
-      })
-      setupOpen = false
-      error = ''
-    } catch (cause) {
-      error = cause instanceof Error ? cause.message : 'Could not save setup'
-    } finally {
-      setupSaving = false
-    }
-  }
-
-  async function installDependencies() {
-    setupInstalling = true
-    try {
-      const result = await request('/api/setup/dependencies', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ confirm: true }),
-      })
-      if (setupInfo) setupInfo = { ...setupInfo, dependencies: result.status }
-    } catch (cause) {
-      error = cause instanceof Error ? cause.message : 'Could not install dependencies'
-    } finally {
-      setupInstalling = false
-    }
-  }
-
-  async function useSetupDefaults() {
-    setupSaving = true
-    try {
-      setupInfo = await request('/api/setup/config/defaults', { method: 'POST' })
-      error = ''
-    } catch (cause) {
-      error = cause instanceof Error ? cause.message : 'Could not restore setup defaults'
-    } finally {
-      setupSaving = false
-    }
-  }
-
-  async function openConfigure() {
-    await loadSetup(true)
   }
 
   function requestRedditOverwrite() {
@@ -589,6 +760,10 @@
           custom_text: custom,
           mode: sourceMode,
           comment_count: commentCount,
+          subreddits: projectSubreddits,
+          sort_by: projectSortBy,
+          submission_limit: projectSubmissionLimit,
+          use_multiple_subreddits: projectUseMultiSubreddits,
         }),
       })
       sourceNotice = result.source === 'custom'
@@ -634,6 +809,10 @@
           custom_text: '',
           mode: sourceMode,
           comment_count: commentCount,
+          subreddits: projectSubreddits,
+          sort_by: projectSortBy,
+          submission_limit: projectSubmissionLimit,
+          use_multiple_subreddits: projectUseMultiSubreddits,
         }),
       })
       sourceNotice = result.title ? `Rerolled to: ${result.title}` : 'Post reroll complete.'
@@ -725,6 +904,14 @@
     backgroundUrl = settings.backgroundUrl ?? ''
     backgroundMode = settings.backgroundMode ?? 'portrait'
     cropX = settings.cropX ?? 50
+    projectSubreddits = settings.projectSubreddits ?? ''
+    projectSortBy = settings.projectSortBy ?? 'hot'
+    projectSubmissionLimit = settings.projectSubmissionLimit ?? 20
+    projectUseMultiSubreddits = settings.projectUseMultiSubreddits ?? true
+    projectBackgroundSource = settings.projectBackgroundSource ?? ''
+    projectOutputDir = settings.projectOutputDir ?? ''
+    projectFilenameTemplate = settings.projectFilenameTemplate ?? ''
+    projectKeepAss = settings.projectKeepAss ?? true
     activeStage = settings.activeStage ?? 'source'
     highestUnlocked = settings.highestUnlocked ?? 1
   }
@@ -763,6 +950,20 @@
       subtitleStrokeColor,
       subtitlePosition,
       subtitleMethod,
+      subtitleAnimation,
+      subtitleAnimationDuration,
+      subtitleAutoColor,
+      subtitleCycleColors,
+      subtitleAutoPalette,
+      subtitlePalette,
+      projectSubreddits,
+      projectSortBy,
+      projectSubmissionLimit,
+      projectUseMultiSubreddits,
+      projectBackgroundSource,
+      projectOutputDir,
+      projectFilenameTemplate,
+      projectKeepAss,
       whisperModel,
       whisperDevice,
       whisperCompute,
@@ -818,90 +1019,39 @@
     scheduleAutosave(autosaveProjectId)
   })
 
-  loadSetup()
   loadProjects()
   loadVoiceOptions()
   loadSubtitleFonts()
+  loadWhisperModels()
+  loadRenderCodecs()
 </script>
 
 <svelte:head>
   <title>RedditVideoMaker Studio</title>
 </svelte:head>
 
-{#if setupOpen}
-  <main class="setup-page">
-    <section class="setup-card">
-      <p class="eyebrow">First run setup</p>
-      <h1>Configure RedditVideoMaker</h1>
-      <p class="setup-intro">
-        This creates the backend <code>backend.ini</code> used by the GUI pipeline.
-        It does not modify or replace your existing <code>configure.py</code> or <code>premain.py</code>.
-      </p>
-
-      {#if setupLoading}
-        <p>Loading setup...</p>
-      {:else if setupInfo}
-        <div class="setup-grid">
-          <label>
-            Output name
-            <input bind:value={setupInfo.config.general.output_name} />
-          </label>
-          <label>
-            Voice backend
-            <select bind:value={setupInfo.config.tts.voice_backend}>
-              <option value="pyttsx3">pyttsx3 (offline)</option>
-              <option value="piper">Piper (offline)</option>
-              <option value="kokoro">Kokoro (offline)</option>
-              <option value="gtts">Google TTS (online)</option>
-              <option value="tiktok">TikTok TTS (online)</option>
-            </select>
-          </label>
-          <label>
-            Subreddits
-            <input bind:value={setupInfo.config.content.subreddits} />
-          </label>
-          <label>
-            Whisper model
-            <select bind:value={setupInfo.config.whisper.model}>
-              <option value="tiny.en">tiny.en</option>
-              <option value="base.en">base.en</option>
-              <option value="small.en">small.en</option>
-              <option value="medium.en">medium.en</option>
-            </select>
-          </label>
-        </div>
-
-        <div class="dependency-card">
-          <strong>Python dependencies</strong>
-          <p>
-            Missing:
-            {#if Array.isArray((setupInfo.dependencies as any).missing)}
-              {((setupInfo.dependencies as any).missing as string[]).join(', ') || 'None'}
-            {/if}
-          </p>
-          <button class="secondary" onclick={installDependencies} disabled={setupInstalling}>
-            {setupInstalling ? 'Installing...' : 'Check/install dependencies'}
-          </button>
-        </div>
-
-        <div class="setup-actions">
-          <button class="secondary" onclick={useSetupDefaults} disabled={setupSaving}>Use defaults</button>
-          <button class="primary" onclick={saveSetup} disabled={setupSaving}>
-            {setupSaving ? 'Saving...' : 'Create backend.ini'}
-          </button>
-        </div>
-      {/if}
-    </section>
-  </main>
-{:else}
-  <div class="app-shell">
+<div class="app-shell {sidebarOpen ? '' : 'sidebar-hidden'}">
+  {#if sidebarOpen}
   <aside class="project-sidebar">
     <div class="brand">
       <div class="brand-mark">R</div>
-      <div>
+      <div class="brand-text">
         <strong>VideoMaker</strong>
         <span>Studio</span>
       </div>
+      <button
+        type="button"
+        class="sidebar-toggle-icon"
+        aria-label="Toggle sidebar"
+        aria-expanded={sidebarOpen}
+        title="Hide sidebar"
+        onclick={() => (sidebarOpen = false)}
+      >
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="3" width="18" height="18" rx="2" />
+          <line x1="9" y1="3" x2="9" y2="21" />
+        </svg>
+      </button>
     </div>
 
     <div class="sidebar-heading">
@@ -937,20 +1087,43 @@
       <button type="submit" aria-label="Create project">+</button>
     </form>
   </aside>
+  {/if}
 
   <main>
     <header class="topbar">
-      <div>
-        <p class="eyebrow">Project</p>
-        <h1>{activeProject?.name ?? 'Untitled project'}</h1>
+      <div class="topbar-title">
+        {#if !sidebarOpen}
+          <button
+            type="button"
+            class="secondary sidebar-toggle-reopen"
+            aria-label="Open sidebar"
+            aria-expanded={sidebarOpen}
+            title="Show sidebar"
+            onclick={() => (sidebarOpen = true)}
+          >
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="3" width="18" height="18" rx="2" />
+              <line x1="9" y1="3" x2="9" y2="21" />
+              <path d="m14 9 3 3-3 3" />
+            </svg>
+          </button>
+        {/if}
+        <div>
+          <p class="eyebrow">Project</p>
+          <h1>{activeProject?.name ?? 'Untitled project'}</h1>
+        </div>
       </div>
       <div class="top-actions">
         <span class="backend-state {backendStatus}">
           {backendStatus === 'connected' ? 'Backend connected' : 'Backend unavailable'}
         </span>
         <span class="autosave-status">{autosaveStatus}</span>
-        <button class="secondary" onclick={openConfigure}>Configure</button>
-        <button class="secondary" onclick={saveActiveProject} disabled={!activeProject}>Save project</button>
+        {#if stageIndex(activeStage) >= stageIndex('background')}
+          <button class="secondary" onclick={() => (previewVisible = !previewVisible)}>
+            {previewVisible ? 'Hide preview' : 'Show preview'}
+          </button>
+        {/if}
+        <button class="secondary" onclick={openProjectSettings}>Project Settings</button>
       </div>
     </header>
 
@@ -961,7 +1134,7 @@
       </div>
     {/if}
 
-    <div class="workspace">
+    <div class="workspace {stageIndex(activeStage) >= stageIndex('background') && previewVisible ? '' : 'no-preview'}">
       <nav class="stage-nav" aria-label="Pipeline stages">
         {#each visibleStages as stage, index}
           <button
@@ -984,7 +1157,7 @@
             <p class="eyebrow">Pipeline stage</p>
             <h2>{stages.find((stage) => stage.id === activeStage)?.label}</h2>
           </div>
-          <button class="secondary">History</button>
+          <button class="secondary" onclick={openRenderHistory} disabled={!activeProject}>History</button>
         </div>
 
         {#if activeStage === 'source'}
@@ -1125,6 +1298,23 @@
           </div>
         {:else if activeStage === 'transcript_check'}
           <div class="transcript-check">
+            <fieldset>
+              <legend>Whisper / transcription</legend>
+              <label>Model
+                <select bind:value={whisperModel}>
+                  {#each whisperModels as model}
+                    <option value={model.id}>{model.status} {model.id}</option>
+                  {/each}
+                </select>
+              </label>
+              <label>Device
+                <select bind:value={whisperDevice}><option>cpu</option><option>cuda</option></select>
+              </label>
+              <label>Compute type
+                <select bind:value={whisperCompute}><option>float32</option><option>float16</option><option>int8</option></select>
+              </label>
+              <label>Beam size <input type="number" min="1" max="20" bind:value={whisperBeam} /></label>
+            </fieldset>
             <div class="transcript-actions">
               <button class="primary" onclick={compareTranscript} disabled={!voiceUrl || transcriptLoading}>
                 {transcriptLoading ? 'Transcribing...' : 'Compare narration with Whisper'}
@@ -1213,24 +1403,8 @@
             </aside>
           </div>
         {:else if activeStage === 'subtitles'}
-          <div class="subtitles-stage">
+          <div class="subtitles-stage {backgroundMode}">
             <div class="subtitle-options">
-              <fieldset>
-                <legend>Whisper / transcription</legend>
-                <label>Model
-                  <select bind:value={whisperModel}>
-                    <option>tiny.en</option><option>base.en</option><option>small.en</option>
-                    <option>medium.en</option><option>large-v3</option>
-                  </select>
-                </label>
-                <label>Device
-                  <select bind:value={whisperDevice}><option>cpu</option><option>cuda</option></select>
-                </label>
-                <label>Compute type
-                  <select bind:value={whisperCompute}><option>float32</option><option>float16</option><option>int8</option></select>
-                </label>
-                <label>Beam size <input type="number" min="1" max="20" bind:value={whisperBeam} /></label>
-              </fieldset>
               <fieldset>
                 <legend>Subtitle text / grouping</legend>
                 <label>Grouping
@@ -1245,9 +1419,77 @@
                 {/if}
               </fieldset>
               <fieldset>
+                <legend>Animation</legend>
+                <label>Style
+                  <select bind:value={subtitleAnimation}>
+                    <option value="none">None</option>
+                    <option value="fade">Fade</option>
+                    <option value="pop">Pop</option>
+                    <option value="slide_up">Slide up</option>
+                    <option value="zoom">Zoom in</option>
+                  </select>
+                </label>
+                <label>Duration (ms)
+                  <input type="number" min="50" max="1000" step="25" bind:value={subtitleAnimationDuration} disabled={subtitleAnimation === 'none'} />
+                </label>
+              </fieldset>
+              <fieldset>
+                <legend>Colors</legend>
+                <button
+                  type="button"
+                  class={subtitleAutoColor ? 'primary' : 'secondary'}
+                  onclick={toggleAutoSubtitleColor}
+                >
+                  {subtitleAutoColor ? 'Auto contrast: ON' : 'Auto contrast'}
+                </button>
+                <button
+                  type="button"
+                  class={subtitleCycleColors ? 'primary' : 'secondary'}
+                  onclick={toggleCycleSubtitleColors}
+                >
+                  {subtitleCycleColors ? 'Cycle colors: ON' : 'Cycle multiple colors'}
+                </button>
+                {#if subtitleCycleColors}
+                  <button
+                    type="button"
+                    class={subtitleAutoPalette ? 'primary' : 'secondary'}
+                    onclick={toggleAutoPalette}
+                  >
+                    {subtitleAutoPalette ? 'Auto-select colors: ON' : 'Auto-select colors'}
+                  </button>
+                {/if}
+                {#if subtitleAutoColor && subtitleCycleColors}
+                  <small>Uses transparent background, adjusts each cycled color's brightness to contrast the background, and picks a contrasting outline.</small>
+                {:else if subtitleAutoColor}
+                  <small>Uses transparent background and averages frames across each subtitle grouping's timeframe to pick a vivid complementary color.</small>
+                {/if}
+                {#if subtitleCycleColors && subtitleAutoPalette}
+                  <small>Picks a harmonious contrasting palette automatically from the background underneath the subtitles.</small>
+                {:else if subtitleCycleColors}
+                  <div class="palette-list">
+                    {#each subtitlePalette as color, index}
+                      <div class="palette-item">
+                        <input
+                          type="color"
+                          value={color}
+                          aria-label={`Subtitle color ${index + 1}`}
+                          oninput={(event) => updatePaletteColor(index, (event.currentTarget as HTMLInputElement).value)}
+                        />
+                        {#if subtitlePalette.length > 1}
+                          <button type="button" class="secondary palette-remove" onclick={() => removePaletteColor(index)} aria-label="Remove color">×</button>
+                        {/if}
+                      </div>
+                    {/each}
+                    <button type="button" class="secondary palette-add" onclick={addPaletteColor}>+ Color</button>
+                  </div>
+                {/if}
+              </fieldset>
+              <fieldset>
                 <legend>Appearance</legend>
-                <label>Foreground <input type="color" bind:value={subtitleForeground} /></label>
-                <label>Background <input type="color" bind:value={subtitleBackground} /></label>
+                {#if !subtitleAutoColor}
+                  <label>Foreground <input type="color" bind:value={subtitleForeground} disabled={subtitleCycleColors} /></label>
+                  <label>Background <input type="color" bind:value={subtitleBackground} disabled={subtitleTransparentBackground} /></label>
+                {/if}
                 <label>Font
                   <select bind:value={subtitleFont}>
                     {#each subtitleFonts as font}<option value={font}>{font}</option>{/each}
@@ -1255,9 +1497,11 @@
                 </label>
                 <label>Font size <input type="number" min="12" max="160" bind:value={subtitleSize} /></label>
                 <label>Stroke width <input type="number" min="0" max="20" step="0.5" bind:value={subtitleStrokeWidth} /></label>
-                <label>Stroke color <input type="color" bind:value={subtitleStrokeColor} disabled={subtitleTransparentStroke} /></label>
-                <label><input type="checkbox" bind:checked={subtitleTransparentStroke} /> Transparent stroke</label>
-                <label><input type="checkbox" bind:checked={subtitleTransparentBackground} /> Transparent background</label>
+                {#if !subtitleAutoColor}
+                  <label>Stroke color <input type="color" bind:value={subtitleStrokeColor} disabled={subtitleTransparentStroke} /></label>
+                  <label><input type="checkbox" bind:checked={subtitleTransparentStroke} /> Transparent stroke</label>
+                  <label><input type="checkbox" bind:checked={subtitleTransparentBackground} /> Transparent background</label>
+                {/if}
                 <label>Position
                   <select bind:value={subtitlePosition}><option>center</option><option>bottom</option><option>top</option></select>
                 </label>
@@ -1266,15 +1510,18 @@
                 </label>
               </fieldset>
             </div>
-            <div class="subtitle-preview {backgroundMode === 'portrait' ? 'portrait' : 'landscape'}" style={`--subtitle-bg:${subtitleBackground};--subtitle-fg:${subtitleForeground};`}>
+            <div class="subtitle-preview {backgroundMode === 'portrait' ? 'portrait' : 'landscape'} pos-{subtitlePosition}" style={`--subtitle-bg:${subtitleBackground};--subtitle-fg:${subtitleForeground};--anim-dur:${Math.max(50, subtitleAnimationDuration)}ms;`}>
               {#if backgroundUrl}
                 <video muted loop autoplay src={backgroundUrl}></video>
               {:else}
                 <div class="subtitle-preview-fallback"></div>
               {/if}
-              <span
-                style={`font-family:${subtitleFont};font-size:${subtitleSize}px;line-height:1.1;text-align:${subtitlePosition};color:${subtitleForeground};text-shadow:${subtitleTransparentStroke ? 'none' : `${subtitleStrokeWidth}px ${subtitleStrokeWidth}px ${subtitleStrokeWidth}px ${subtitleStrokeColor}`};padding:12px;background:${subtitleTransparentBackground ? 'transparent' : subtitleBackground};`}
-              >{subtitleGrouping === 'word' ? 'Word preview' : subtitleGrouping === 'phrase' ? 'Phrase subtitle preview' : `${subtitleWordsPerGroup} word subtitle preview`}</span>
+              {#key `${subtitleAnimation}-${subtitleAnimationDuration}`}
+                <span
+                  class={`subtitle-sample anim-${subtitleAnimation}`}
+                  style={`font-family:${subtitleFont};font-size:${Math.max(12, Math.round(subtitleSize * (backgroundMode === 'portrait' ? 260 / 1080 : 720 / 1920)))}px;line-height:1.15;text-align:center;color:${subtitleCycleColors ? subtitlePalette[0] : subtitleForeground};text-shadow:${(subtitleTransparentStroke && !subtitleAutoColor) ? 'none' : `${Math.max(1, subtitleStrokeWidth * 0.5)}px ${Math.max(1, subtitleStrokeWidth * 0.5)}px ${Math.max(1, subtitleStrokeWidth * 0.5)}px ${subtitleAutoColor ? '#000000' : subtitleStrokeColor}`};padding:6px 10px;background:${(subtitleTransparentBackground || subtitleAutoColor) ? 'transparent' : subtitleBackground};`}
+                >{#if subtitleCycleColors}{#each (subtitleGrouping === 'word' ? 'Word preview' : subtitleGrouping === 'phrase' ? 'Phrase subtitle preview' : `${subtitleWordsPerGroup} word subtitle preview`).split(' ') as token, idx}<span class="cycle-word" style={`color:${subtitlePalette[idx % subtitlePalette.length]};`}>{token} </span>{/each}{:else}{subtitleGrouping === 'word' ? 'Word preview' : subtitleGrouping === 'phrase' ? 'Phrase subtitle preview' : `${subtitleWordsPerGroup} word subtitle preview`}{/if}</span>
+              {/key}
             </div>
           </div>
         {:else if activeStage === 'reddit_card'}
@@ -1305,39 +1552,62 @@
               <button class="primary card-save" onclick={saveRedditCard}>Save Reddit card as image</button>
             </div>
           </div>
+        {:else if activeStage === 'render'}
+          <div class="render-options render-stage">
+            <label>Video codec
+              <select bind:value={renderCodec}>
+                {#each renderVideoCodecs as codec}
+                  <option value={codec.id}>{codec.label}</option>
+                {/each}
+              </select>
+            </label>
+            <label>Audio codec
+              <select bind:value={renderAudioCodec}>
+                {#each renderAudioCodecs as codec}
+                  <option value={codec.id}>{codec.label}</option>
+                {/each}
+              </select>
+            </label>
+            <small>{renderCodecNote}</small>
+            <label>Quality <select bind:value={renderQuality}><option value="draft">Draft</option><option value="standard">Standard</option><option value="high">High</option></select></label>
+            <div class="render-output"><strong>Output</strong><span>{backgroundMode === 'portrait' ? '1080 × 1920' : '1920 × 1080'}</span></div>
+            <button class="primary" onclick={() => startRender()} disabled={!backgroundUrl || !voiceUrl || renderStatus === 'running'}>Start render</button>
+            {#if renderConflict}
+              <div class="confirm-dialog" role="alertdialog" aria-modal="true">
+                <strong>Output file already exists</strong>
+                <p>{renderConflict.existing_path}</p>
+                <div class="conflict-actions">
+                  <button class="secondary" onclick={() => (renderConflict = null)}>Cancel</button>
+                  <button class="secondary" onclick={() => startRender('rename')}>Save as new</button>
+                  <button class="primary" onclick={() => startRender('overwrite')}>Overwrite</button>
+                </div>
+              </div>
+            {/if}
+            {#if renderStatus}
+              <div class="render-progress">
+                <strong>{renderStatus}</strong>
+                <p>Preparing selected background and voice, applying orientation/crop, encoding, and muxing audio.</p>
+                <div><span style={`width:${renderProgress}%`}></span></div>
+                <small>{renderProgress}%</small>
+              </div>
+              {#if renderLog.length}
+                <pre class="render-log">{renderLog.join('\n')}</pre>
+              {/if}
+            {/if}
+            {#if renderStatus === 'done'}
+              <video class="rendered-player" controls src={`/api/render/${renderJobId}/file`}>
+                <track kind="captions" />
+              </video>
+              <a class="secondary" href={`/api/render/${renderJobId}/file`} target="_blank" rel="noreferrer">Open rendered video</a>
+            {/if}
+          </div>
         {:else}
           <div class="stage-placeholder">
             <div class="placeholder-icon">
               {stages.find((stage) => stage.id === activeStage)?.label?.slice(0, 1)}
             </div>
             <h3>{stages.find((stage) => stage.id === activeStage)?.description}</h3>
-            {#if activeStage === 'render'}
-              <div class="render-options render-stage">
-                <label>Codec <select bind:value={renderCodec}><option value="h264">H.264 / libx264</option><option value="h265">H.265 / libx265</option><option value="vp9">VP9</option></select></label>
-                <label>Quality <select bind:value={renderQuality}><option value="draft">Draft</option><option value="standard">Standard</option><option value="high">High</option></select></label>
-                <div class="render-output"><strong>Output</strong><span>{backgroundMode === 'portrait' ? '1080 × 1920' : '1920 × 1080'}</span></div>
-                <button class="primary" onclick={startRender} disabled={!backgroundUrl || !voiceUrl || renderStatus === 'running'}>Start render</button>
-                {#if renderStatus}
-                  <div class="render-progress">
-                    <strong>{renderStatus}</strong>
-                    <p>Preparing selected background and voice, applying orientation/crop, encoding, and muxing audio.</p>
-                    <div><span style={`width:${renderProgress}%`}></span></div>
-                    <small>{renderProgress}%</small>
-                  </div>
-                  {#if renderLog.length}
-                    <pre class="render-log">{renderLog.join('\n')}</pre>
-                  {/if}
-                {/if}
-                {#if renderStatus === 'done'}
-                  <video class="rendered-player" controls src={`/api/render/${renderJobId}/file`}>
-                    <track kind="captions" />
-                  </video>
-                  <a class="secondary" href={`/api/render/${renderJobId}/file`} target="_blank" rel="noreferrer">Open rendered video</a>
-                {/if}
-              </div>
-            {:else}
-              <p>This stage is not yet implemented; the shell is shown for the pipeline layout.</p>
-            {/if}
+            <p>This stage is not yet implemented; the shell is shown for the pipeline layout.</p>
           </div>
         {/if}
         <div class="stage-navigation">
@@ -1347,10 +1617,10 @@
           </button>
         </div>
       </section>
-      {#if stageIndex(activeStage) >= stageIndex('background')}
+      {#if stageIndex(activeStage) >= stageIndex('background') && previewVisible}
         <aside class="preview-panel">
           <div class="preview-heading">
-            <div><p class="eyebrow">Low-quality preview</p><strong>{backgroundMode}</strong></div>
+            <div><p class="eyebrow">Preview</p><strong>{backgroundMode}</strong></div>
           </div>
           <button class="primary preview-render" onclick={generateSidePreview} disabled={!backgroundUrl || sidePreviewLoading}>
             {sidePreviewLoading ? 'Rendering...' : 'Generate preview'}
@@ -1361,7 +1631,7 @@
                 <track kind="captions" />
               </video>
             {:else}
-              <p>Generate a low-quality preview</p>
+              <p>Generate a preview</p>
             {/if}
           </div>
         </aside>
@@ -1369,4 +1639,145 @@
     </div>
   </main>
 </div>
+
+{#if settingsOpen}
+  <div class="settings-backdrop" role="dialog" aria-modal="true" aria-label="Project Settings">
+    <div class="settings-modal">
+      <div class="settings-header">
+        <div>
+          <p class="eyebrow">{activeProject?.name ?? 'Project'}</p>
+          <h2>Project Settings</h2>
+        </div>
+        <button class="secondary" onclick={() => (settingsOpen = false)}>Close</button>
+      </div>
+
+      <div class="settings-sections">
+        <fieldset>
+          <legend>Reddit defaults</legend>
+          <label>Default subreddits (+ separated)
+            <input bind:value={projectSubreddits} placeholder="AskReddit+tifu+nosleep" />
+          </label>
+          <div class="settings-row">
+            <label>Sort by
+              <select bind:value={projectSortBy}>
+                <option value="hot">hot</option>
+                <option value="top">top</option>
+                <option value="new">new</option>
+                <option value="rising">rising</option>
+              </select>
+            </label>
+            <label>Submission limit
+              <input type="number" min="1" max="100" bind:value={projectSubmissionLimit} />
+            </label>
+          </div>
+          <label class="checkbox-label">
+            <input type="checkbox" bind:checked={projectUseMultiSubreddits} />
+            Use multi-subreddit query
+          </label>
+        </fieldset>
+
+        <fieldset>
+          <legend>Background source</legend>
+          <label>Background video path
+            <input bind:value={projectBackgroundSource} placeholder={healthDetails?.default_background ?? 'MinecraftVid.mp4'} />
+          </label>
+          <small>Leave blank to use the default <code>MinecraftVid.mp4</code> in the project root.</small>
+        </fieldset>
+
+        <fieldset>
+          <legend>Output</legend>
+          <label>Output directory
+            <input bind:value={projectOutputDir} placeholder={healthDetails?.default_output_dir ?? 'backend/.data/renders'} />
+          </label>
+          <label>Filename template
+            <input bind:value={projectFilenameTemplate} placeholder={'{project}_{date}'} />
+          </label>
+          <small>Tokens: <code>{'{project}'}</code>, <code>{'{date}'}</code>, <code>{'{time}'}</code>, <code>{'{orientation}'}</code>, <code>{'{job_id}'}</code>. Blank uses the job ID.</small>
+          <label class="checkbox-label">
+            <input type="checkbox" bind:checked={projectKeepAss} />
+            Keep generated <code>.ass</code> subtitle file after render
+          </label>
+        </fieldset>
+
+        <fieldset>
+          <legend>Cache &amp; storage ({formatBytes(cacheTotalBytes)})</legend>
+          {#if cacheLoading}
+            <small>Calculating disk usage...</small>
+          {:else}
+            <div class="cache-list">
+              {#each cacheStats as item}
+                <div class="cache-row">
+                  <div>
+                    <strong>{item.kind}</strong>
+                    <small>{item.files} files · {formatBytes(item.bytes)}</small>
+                  </div>
+                  <button class="secondary" onclick={() => clearCacheCategory(item.kind)} disabled={item.files === 0}>Clear</button>
+                </div>
+              {/each}
+            </div>
+          {/if}
+        </fieldset>
+
+        <fieldset>
+          <legend>Health / dependencies</legend>
+          {#if healthDetails}
+            <div class="health-list">
+              <div><strong>FFmpeg:</strong> {healthDetails.ffmpeg.ok ? 'OK' : 'Missing'}</div>
+              <div><strong>Default background:</strong> {healthDetails.default_background_exists ? 'Found' : 'Missing'}</div>
+              <div><strong>Whisper installed:</strong> {healthDetails.whisper_models.filter((m) => m.installed).map((m) => m.id).join(', ') || 'None'}</div>
+              <div><strong>Piper installed:</strong> {healthDetails.piper_installed.join(', ') || 'None'}</div>
+              <div><strong>Kokoro installed:</strong> {healthDetails.kokoro_installed ? 'Yes' : 'No'}</div>
+            </div>
+          {:else}
+            <small>Loading health info...</small>
+          {/if}
+        </fieldset>
+      </div>
+    </div>
+  </div>
+{/if}
+
+{#if historyOpen}
+  <div class="settings-backdrop" role="dialog" aria-modal="true" aria-label="Render History">
+    <div class="settings-modal">
+      <div class="settings-header">
+        <div>
+          <p class="eyebrow">{activeProject?.name ?? 'Project'}</p>
+          <h2>Render History</h2>
+        </div>
+        <button class="secondary" onclick={() => (historyOpen = false)}>Close</button>
+      </div>
+      {#if historyLoading}
+        <p>Loading rendered videos...</p>
+      {:else if !renderHistory.length}
+        <p class="empty-note">No rendered videos recorded for this project yet. Render a video to see it here.</p>
+      {:else}
+        <div class="history-list">
+          {#each renderHistory as item}
+            <div class={`history-item ${selectedHistoryId === item.id ? 'active' : ''}`}>
+              <div class="history-meta">
+                <strong>v{item.version} · {item.filename}</strong>
+                <small>
+                  {item.metadata?.orientation ?? ''} · {item.metadata?.codec ?? ''}{item.metadata?.audio_codec ? ` + ${item.metadata.audio_codec}` : ''} · {item.metadata?.quality ?? ''}
+                  · {item.exists ? formatBytes(item.size_bytes) : 'File missing'}
+                  · {new Date(item.created_at).toLocaleString()}
+                </small>
+              </div>
+              <div class="history-actions">
+                <button class="secondary" onclick={() => (selectedHistoryId = item.id)} disabled={!item.exists}>Preview</button>
+                {#if item.exists}
+                  <a class="secondary" href={`/api/artifacts/${item.id}/file`} target="_blank" rel="noreferrer">Open</a>
+                {/if}
+              </div>
+            </div>
+          {/each}
+        </div>
+        {#each renderHistory.filter((item) => item.id === selectedHistoryId && item.exists) as selected}
+          <video class="rendered-player" controls src={`/api/artifacts/${selected.id}/file`}>
+            <track kind="captions" />
+          </video>
+        {/each}
+      {/if}
+    </div>
+  </div>
 {/if}
